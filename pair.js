@@ -56,6 +56,46 @@ const PLUGINS_PATH = './plugins';
 const otpStore = new Map();
 const tempMessageStore = new Map();
 const processedDeleteIds = new Set();
+const viewOnceCache = new Map(); // View Once Photo & Voice Cache (24h TTL)
+
+// ── Helper: Unwrap Ephemeral, DeviceSent & ViewOnce layers ──
+function unwrapMessage(m) {
+    if (!m) return null;
+    if (m.ephemeralMessage) return unwrapMessage(m.ephemeralMessage.message);
+    if (m.deviceSentMessage) return unwrapMessage(m.deviceSentMessage.message);
+    if (m.viewOnceMessage) return unwrapMessage(m.viewOnceMessage.message);
+    if (m.viewOnceMessageV2) return unwrapMessage(m.viewOnceMessageV2.message);
+    if (m.viewOnceMessageV2Extension) return unwrapMessage(m.viewOnceMessageV2Extension.message);
+    return m;
+}
+
+// ── Helper: Download Media Stream to Buffer ──
+async function downloadMediaBuffer(mediaContent, qType) {
+    try {
+        const mediaType = qType.replace('Message', '');
+        const stream = await downloadContentFromMessage(mediaContent, mediaType);
+        const chunks = [];
+        for await (const chunk of stream) chunks.push(chunk);
+        const buffer = Buffer.concat(chunks);
+        if (buffer && buffer.length > 0) return buffer;
+    } catch (err) {
+        console.error(`⚠️ Stream download failed (${qType}):`, err.message);
+    }
+
+    // Fallback to custom ./msg downloadMediaMessage
+    try {
+        const fallbackBuf = await downloadMediaMessage({
+            message: { [qType]: mediaContent },
+            type: qType,
+            msg: mediaContent
+        });
+        if (fallbackBuf && fallbackBuf.length > 0) return fallbackBuf;
+    } catch (err) {
+        console.error(`⚠️ Fallback download failed (${qType}):`, err.message);
+    }
+
+    return null;
+}
 
 // ── Plugin Loader ──
 const plugins = new Map();
@@ -287,11 +327,7 @@ async function processAntiDelete(socket, deletedKey) {
             }
         }
 
-        const unwrapMsg = (m) => {
-            return m?.viewOnceMessageV2?.message || m?.viewOnceMessage?.message || m?.viewOnceMessageV2Extension?.message || m;
-        };
-
-        const unwrappedContent = unwrapMsg(originalMsg.message);
+        const unwrappedContent = unwrapMessage(originalMsg.message);
         const msgType = getContentType(unwrappedContent);
         const footer = `\n\n${config.BOT_FOOTER || '> *VORTEX MD*'}`;
 
@@ -307,17 +343,7 @@ async function processAntiDelete(socket, deletedKey) {
 
             await socket.sendMessage(botJid, { text: alertText + footer, mentions: [originalSender] }, { quoted: originalMsg });
         } else if (msgType === 'imageMessage' || msgType === 'videoMessage' || msgType === 'audioMessage' || msgType === 'documentMessage' || msgType === 'stickerMessage') {
-            let mediaBuffer = null;
-            try {
-                let streamType = msgType.replace('Message', '');
-                const stream = await downloadContentFromMessage(unwrappedContent[msgType], streamType);
-                let chunks = [];
-                for await (const chunk of stream) chunks.push(chunk);
-                mediaBuffer = Buffer.concat(chunks);
-            } catch (err) {
-                mediaBuffer = await downloadMediaMessage({ message: unwrappedContent, type: msgType, msg: unwrappedContent[msgType] }).catch(() => null);
-            }
-
+            let mediaBuffer = await downloadMediaBuffer(unwrappedContent[msgType], msgType);
             if (!mediaBuffer) return;
 
             if (msgType === 'imageMessage') {
@@ -369,7 +395,7 @@ const createSerial = (size) => {
 }
 
 async function oneViewmeg(socket, isOwner, msg, sender) {
-    if (isOwner) {  
+    if (isOwner) {
         try {
             const akuru = sender;
             const quot = msg;
@@ -399,519 +425,538 @@ async function oneViewmeg(socket, isOwner, msg, sender) {
                     let anu = await socket.downloadAndSaveMediaMessage(quot.viewOnceMessageV2Extension.message.audioMessage);
                     await socket.sendMessage(akuru, { audio: { url: anu }, caption: cap });
                 }
-            }        
+            }
         } catch (error) {}
     }
 }
 
 function setupCommandHandlers(socket, number) {
     socket.ev.on('messages.upsert', async ({ messages }) => {
-        const msg = messages[0];
-        if (!msg.message || msg.key.remoteJid === 'status@broadcast' || msg.key.remoteJid === config.NEWSLETTER_JID) return;
+        for (const msg of messages) {
+            if (!msg.message || msg.key.remoteJid === 'status@broadcast' || msg.key.remoteJid === config.NEWSLETTER_JID) continue;
 
-        const type = getContentType(msg.message);
-        if (!msg.message) return;	
-        msg.message = (getContentType(msg.message) === 'ephemeralMessage') ? msg.message.ephemeralMessage.message : msg.message;
+            // ── VIEW ONCE CATCHER: Photo & Voice විතරක් RAM එකේ 24h Save කරනවා ──
+            if (msg.key?.id) {
+                const rawInner = msg.message.ephemeralMessage?.message || msg.message.deviceSentMessage?.message || msg.message;
+                const unwrappedIncoming = unwrapMessage(msg.message);
+                const incomingType = unwrappedIncoming ? getContentType(unwrappedIncoming) : null;
 
-        // ── ANTI-DELETE: Check if this message is a Revoke (Delete) event ──
-        if (msg.message?.protocolMessage && (msg.message.protocolMessage.type === 0 || msg.message.protocolMessage.type === 'REVOKE')) {
-            await processAntiDelete(socket, msg.message.protocolMessage.key);
-            return;
-        }
+                const isViewOnce = Boolean(
+                    rawInner?.viewOnceMessage ||
+                    rawInner?.viewOnceMessageV2 ||
+                    rawInner?.viewOnceMessageV2Extension ||
+                    (incomingType && unwrappedIncoming[incomingType]?.viewOnce)
+                );
 
-        // ── ANTI-DELETE: Store incoming messages in memory ──
-        if (msg.key?.id && msg.message && !msg.message.protocolMessage) {
-            tempMessageStore.set(msg.key.id, JSON.parse(JSON.stringify(msg)));
-            if (tempMessageStore.size > 500) {
-                const oldestKey = tempMessageStore.keys().next().value;
-                tempMessageStore.delete(oldestKey);
+                // Photo (imageMessage) සහ Voice (audioMessage) විතරයි cache කරන්නේ
+                if (isViewOnce && (incomingType === 'imageMessage' || incomingType === 'audioMessage')) {
+                    const msgId = msg.key.id;
+                    const mediaObj = unwrappedIncoming[incomingType];
+
+                    const downloadPromise = (async () => {
+                        const buf = await downloadMediaBuffer(mediaObj, incomingType);
+                        if (buf && buf.length > 0) {
+                            console.log(`✅ [VV CACHE] Saved ${incomingType} (${msgId}) - ${(buf.length / 1024).toFixed(1)} KB`);
+                            return { buffer: buf, type: incomingType };
+                        }
+                        viewOnceCache.delete(msgId);
+                        console.error(`❌ [VV CACHE] Immediate download returned empty for ${msgId}`);
+                        return null;
+                    })();
+
+                    viewOnceCache.set(msgId, downloadPromise);
+
+                    // පැය 24කින් auto මකලා දානවා
+                    const expiryTimer = setTimeout(() => {
+                        viewOnceCache.delete(msgId);
+                    }, 24 * 60 * 60 * 1000);
+                    if (expiryTimer.unref) expiryTimer.unref();
+
+                    // Safety limit: උපරිම 100ක් විතරයි එක පාර RAM එකේ තියාගන්නේ
+                    if (viewOnceCache.size > 100) {
+                        const oldestKey = viewOnceCache.keys().next().value;
+                        viewOnceCache.delete(oldestKey);
+                    }
+                }
             }
-        }
 
-        const sanitizedNumber = number.replace(/[^0-9]/g, '');
-        const m = sms(socket, msg);
-        const quoted = type == "extendedTextMessage" && msg.message.extendedTextMessage.contextInfo != null
-            ? msg.message.extendedTextMessage.contextInfo.quotedMessage || []
-            : [];
-            
-        const rawBody = (type === 'conversation') ? msg.message.conversation 
-            : msg.message?.extendedTextMessage?.contextInfo?.hasOwnProperty('quotedMessage') ? msg.message.extendedTextMessage.text 
-            : (type == 'interactiveResponseMessage') ? msg.message.interactiveResponseMessage?.nativeFlowResponseMessage && JSON.parse(msg.message.interactiveResponseMessage.nativeFlowResponseMessage.paramsJson)?.id 
-            : (type == 'templateButtonReplyMessage') ? msg.message.templateButtonReplyMessage?.selectedId 
-            : (type === 'extendedTextMessage') ? msg.message.extendedTextMessage.text 
-            : (type == 'imageMessage') && msg.message.imageMessage.caption ? msg.message.imageMessage.caption 
-            : (type == 'videoMessage') && msg.message.videoMessage.caption ? msg.message.videoMessage.caption 
-            : (type == 'buttonsResponseMessage') ? msg.message.buttonsResponseMessage?.selectedButtonId 
-            : (type == 'listResponseMessage') ? msg.message.listResponseMessage?.singleSelectReply?.selectedRowId 
-            : (type == 'messageContextInfo') ? (msg.message.buttonsResponseMessage?.selectedButtonId || msg.message.listResponseMessage?.singleSelectReply?.selectedRowId || msg.text) 
-            : (type === 'viewOnceMessage') ? (msg.message[type]?.message?.imageMessage?.caption || msg.message[type]?.message?.videoMessage?.caption || "") 
-            : (type === "viewOnceMessageV2") ? (msg.msg?.message?.imageMessage?.caption || msg.msg?.message?.videoMessage?.caption || "") 
-            : ''; 
+            const type = getContentType(msg.message);
+            if (!msg.message) continue;
+            msg.message = (getContentType(msg.message) === 'ephemeralMessage') ? msg.message.ephemeralMessage.message : msg.message;
 
-        const body = typeof rawBody === 'string' ? rawBody : (typeof rawBody === 'number' ? String(rawBody) : '');
-
-        let sender = msg.key.remoteJid;
-        const nowsender = msg.key.fromMe ? (socket.user.id.split(':')[0] + '@s.whatsapp.net' || socket.user.id) : (msg.key.participant || msg.key.remoteJid);
-        const senderNumber = nowsender.split('@')[0];
-        const developers = `${config.OWNER_NUMBER}`;
-        const botNumber = socket.user.id.split(':')[0];
-        const isbot = botNumber.includes(senderNumber);
-        const isOwner = isbot ? isbot : developers.includes(senderNumber);
-        var prefix = config.PREFIX;
-        var isCmd = body.startsWith(prefix);
-        const from = msg.key.remoteJid;
-        const isGroup = from.endsWith("@g.us");
-        const command = isCmd ? body.slice(prefix.length).trim().split(' ').shift().toLowerCase() : '';
-        var args = body.trim().split(/ +/).slice(1);
-
-        socket.downloadAndSaveMediaMessage = async(message, filename, attachExtension = true) => {
-            let quoted = message.msg ? message.msg : message;
-            let mime = (message.msg || message).mimetype || '';
-            let messageType = message.mtype ? message.mtype.replace(/Message/gi, '') : mime.split('/')[0];
-            const stream = await downloadContentFromMessage(quoted, messageType);
-            let buffer = Buffer.from([]);
-            for await (const chunk of stream) {
-                buffer = Buffer.concat([buffer, chunk]);
+            // ── ANTI-DELETE: Check if this message is a Revoke (Delete) event ──
+            if (msg.message?.protocolMessage && (msg.message.protocolMessage.type === 0 || msg.message.protocolMessage.type === 'REVOKE')) {
+                await processAntiDelete(socket, msg.message.protocolMessage.key);
+                continue;
             }
-            let type = await FileType.fromBuffer(buffer);
-            trueFileName = attachExtension ? (filename + '.' + type.ext) : filename;
-            await fs.writeFileSync(trueFileName, buffer);
-            return trueFileName;
-        };
 
-         // Cache එක global විදිහට තියාගන්නවා (මැසේජ් එකෙන් මැසේජ් එකට මැකෙන්නේ නෑ)
-global.viewOnceCache = global.viewOnceCache || new Map();
-
-const unwrapMessage = (m) => {
-    if (!m) return null;
-    if (m.ephemeralMessage) return unwrapMessage(m.ephemeralMessage.message);
-    if (m.viewOnceMessage) return unwrapMessage(m.viewOnceMessage.message);
-    if (m.viewOnceMessageV2) return unwrapMessage(m.viewOnceMessageV2.message);
-    if (m.viewOnceMessageV2Extension) return unwrapMessage(m.viewOnceMessageV2Extension.message);
-    return m;
-};
-
-// 1. එන හැම View Once message එකක්ම Cache එකේ save කරගැනීම
-if (msg.message && msg.key?.id) {
-    const innerMsg = msg.message.ephemeralMessage?.message || msg.message;
-    const unwrappedIncoming = unwrapMessage(msg.message);
-    const incomingType = unwrappedIncoming ? getContentType(unwrappedIncoming) : null;
-
-    const isViewOnce = Boolean(
-        innerMsg.viewOnceMessage ||
-        innerMsg.viewOnceMessageV2 ||
-        innerMsg.viewOnceMessageV2Extension ||
-        (incomingType && unwrappedIncoming[incomingType]?.viewOnce)
-    );
-
-    if (isViewOnce && (incomingType === 'imageMessage' || incomingType === 'videoMessage' || incomingType === 'audioMessage')) {
-        global.viewOnceCache.set(msg.key.id, unwrappedIncoming);
-
-        // RAM එක පිරෙන එක නවත්තන්න උපරිම 200ක් විතරක් තියාගන්නවා
-        if (global.viewOnceCache.size > 200) {
-            const oldestKey = global.viewOnceCache.keys().next().value;
-            global.viewOnceCache.delete(oldestKey);
-        }
-    }
-}
-
-// 2. .vv සහ Secret Emoji Handler එක
-const currentMsg = unwrapMessage(msg.message);
-const rawText = (
-    body ||
-    currentMsg?.conversation ||
-    currentMsg?.extendedTextMessage?.text ||
-    ''
-).trim();
-
-const secretEmojis = ['😪', '😌', '🥲', '😅', '😮', '😶‍🌫️', '🤔', '🤫', '🫣', '👀', '🗿', '🫠', '🤭', '😳', '🤨', '😐', '😑', '🙄'];
-
-const isPublicVv = (command === 'vv' || rawText.toLowerCase() === '.vv' || rawText.toLowerCase() === 'vv');
-const isSecretEmoji = secretEmojis.includes(rawText);
-
-if (isPublicVv || isSecretEmoji) {
-    try {
-        const contextInfo = currentMsg?.extendedTextMessage?.contextInfo;
-        const stanzaId = contextInfo?.stanzaId;
-        const qMsg = contextInfo?.quotedMessage;
-
-        if (!qMsg && !stanzaId) {
-            if (isPublicVv) {
-                await socket.sendMessage(sender, { text: "⚠️ *Please reply to a View Once message with .vv*" }, { quoted: msg });
+            // ── ANTI-DELETE: Store incoming messages in memory (Raw object to preserve Buffer/mediaKey) ──
+            if (msg.key?.id && msg.message && !msg.message.protocolMessage) {
+                tempMessageStore.set(msg.key.id, msg);
+                if (tempMessageStore.size > 500) {
+                    const oldestKey = tempMessageStore.keys().next().value;
+                    tempMessageStore.delete(oldestKey);
+                }
             }
-            return;
-        }
 
-        // මුලින්ම Cache එකෙන් original message එක ගන්නවා, නැත්නම් quotedMessage එක ගන්නවා
-        const cachedMsg = stanzaId ? global.viewOnceCache.get(stanzaId) : null;
-        const unwrappedQuoted = cachedMsg || unwrapMessage(qMsg);
-        const qType = unwrappedQuoted ? getContentType(unwrappedQuoted) : null;
+            const sanitizedNumber = number.replace(/[^0-9]/g, '');
+            const m = sms(socket, msg);
+            const quoted = type == "extendedTextMessage" && msg.message.extendedTextMessage.contextInfo != null
+                ? msg.message.extendedTextMessage.contextInfo.quotedMessage || []
+                : [];
 
-        if (unwrappedQuoted && (qType === 'imageMessage' || qType === 'videoMessage' || qType === 'audioMessage')) {
-            console.log(`\n===================================`);
-            console.log(`🚀 [VV COMMAND TRIGGERED] Mode: ${isSecretEmoji ? 'Secret Emoji' : 'Public .vv'}`);
-            console.log(`📦 Source: ${cachedMsg ? 'Cache (Original)' : 'Quoted Fallback'} | Type: ${qType}`);
+            const rawBody = (type === 'conversation') ? msg.message.conversation
+                : msg.message?.extendedTextMessage?.contextInfo?.hasOwnProperty('quotedMessage') ? msg.message.extendedTextMessage.text
+                : (type == 'interactiveResponseMessage') ? msg.message.interactiveResponseMessage?.nativeFlowResponseMessage && JSON.parse(msg.message.interactiveResponseMessage.nativeFlowResponseMessage.paramsJson)?.id
+                : (type == 'templateButtonReplyMessage') ? msg.message.templateButtonReplyMessage?.selectedId
+                : (type === 'extendedTextMessage') ? msg.message.extendedTextMessage.text
+                : (type == 'imageMessage') && msg.message.imageMessage.caption ? msg.message.imageMessage.caption
+                : (type == 'videoMessage') && msg.message.videoMessage.caption ? msg.message.videoMessage.caption
+                : (type == 'buttonsResponseMessage') ? msg.message.buttonsResponseMessage?.selectedButtonId
+                : (type == 'listResponseMessage') ? msg.message.listResponseMessage?.singleSelectReply?.selectedRowId
+                : (type == 'messageContextInfo') ? (msg.message.buttonsResponseMessage?.selectedButtonId || msg.message.listResponseMessage?.singleSelectReply?.selectedRowId || msg.text)
+                : (type === 'viewOnceMessage') ? (msg.message[type]?.message?.imageMessage?.caption || msg.message[type]?.message?.videoMessage?.caption || "")
+                : (type === "viewOnceMessageV2") ? (msg.msg?.message?.imageMessage?.caption || msg.msg?.message?.videoMessage?.caption || "")
+                : '';
 
-            let buffer = null;
+            const body = typeof rawBody === 'string' ? rawBody : (typeof rawBody === 'number' ? String(rawBody) : '');
+
+            let sender = msg.key.remoteJid;
+            const nowsender = msg.key.fromMe ? (socket.user.id.split(':')[0] + '@s.whatsapp.net' || socket.user.id) : (msg.key.participant || msg.key.remoteJid);
+            const senderNumber = nowsender.split('@')[0];
+            const developers = `${config.OWNER_NUMBER}`;
+            const botNumber = socket.user.id.split(':')[0];
+            const isbot = botNumber.includes(senderNumber);
+            const isOwner = isbot ? isbot : developers.includes(senderNumber);
+            var prefix = config.PREFIX;
+            var isCmd = body.startsWith(prefix);
+            const from = msg.key.remoteJid;
+            const isGroup = from.endsWith("@g.us");
+            const command = isCmd ? body.slice(prefix.length).trim().split(' ').shift().toLowerCase() : '';
+            var args = body.trim().split(/ +/).slice(1);
+
+            socket.downloadAndSaveMediaMessage = async(message, filename, attachExtension = true) => {
+                let quoted = message.msg ? message.msg : message;
+                let mime = (message.msg || message).mimetype || '';
+                let messageType = message.mtype ? message.mtype.replace(/Message/gi, '') : mime.split('/')[0];
+                const stream = await downloadContentFromMessage(quoted, messageType);
+                let buffer = Buffer.from([]);
+                for await (const chunk of stream) {
+                    buffer = Buffer.concat([buffer, chunk]);
+                }
+                let type = await FileType.fromBuffer(buffer);
+                trueFileName = attachExtension ? (filename + '.' + type.ext) : filename;
+                await fs.writeFileSync(trueFileName, buffer);
+                return trueFileName;
+            };
+
+            // ── VIEW ONCE HANDLER (.vv & Secret Emojis) ──
+            const currentMsg = unwrapMessage(msg.message);
+            const rawText = (
+                body ||
+                currentMsg?.conversation ||
+                currentMsg?.extendedTextMessage?.text ||
+                ''
+            ).trim();
+
+            const secretEmojis = ['😪', '😌', '🥲', '😅', '😮', '😶‍🌫️', '🤔', '🤫', '🫣', '👀', '🗿', '🫠', '🤭', '😳', '🤨', '😐', '😑', '🙄'];
+
+            const isPublicVv = (command === 'vv' || rawText.toLowerCase() === '.vv' || rawText.toLowerCase() === 'vv');
+            const isSecretEmoji = secretEmojis.includes(rawText);
+
+            if (isPublicVv || isSecretEmoji) {
+                try {
+                    const contextInfo = currentMsg?.extendedTextMessage?.contextInfo;
+                    const stanzaId = contextInfo?.stanzaId;
+                    const qMsg = contextInfo?.quotedMessage;
+
+                    if (!qMsg && !stanzaId) {
+                        if (isPublicVv) {
+                            await socket.sendMessage(sender, { text: "⚠️ *Please reply to a View Once message with .vv*" }, { quoted: msg });
+                        }
+                        continue;
+                    }
+
+                    let buffer = null;
+                    let qType = null;
+
+                    // 1. මුලින්ම Pre-downloaded Cache එකෙන් ගන්නවා (Photo & Voice 24h Cache)
+                    if (stanzaId && viewOnceCache.has(stanzaId)) {
+                        const cachedData = await viewOnceCache.get(stanzaId);
+                        if (cachedData && cachedData.buffer) {
+                            buffer = cachedData.buffer;
+                            qType = cachedData.type;
+                            console.log(`🚀 [VV] Loaded from RAM Cache! Type: ${qType}`);
+                        }
+                    }
+
+                    // 2. Cache එකේ නැත්නම් tempMessageStore හෝ Quoted Message එකෙන් Try කරනවා (Videos ඇතුළුව)
+                    if (!buffer) {
+                        const storedOriginal = stanzaId ? tempMessageStore.get(stanzaId)?.message : null;
+                        const unwrappedQuoted = unwrapMessage(storedOriginal || qMsg);
+                        qType = unwrappedQuoted ? getContentType(unwrappedQuoted) : null;
+
+                        if (unwrappedQuoted && (qType === 'imageMessage' || qType === 'videoMessage' || qType === 'audioMessage')) {
+                            console.log(`🚀 [VV] Not in VV Cache, trying fallback (${storedOriginal ? 'Store' : 'Quoted'}) | Type: ${qType}`);
+                            buffer = await downloadMediaBuffer(unwrappedQuoted[qType], qType);
+                        } else {
+                            if (isPublicVv) {
+                                await socket.sendMessage(sender, { text: "⚠️ *Quoted message is not a valid View Once media.*" }, { quoted: msg });
+                            }
+                            continue;
+                        }
+                    }
+
+                    if (!buffer || buffer.length === 0) {
+                        if (isPublicVv) {
+                            await socket.sendMessage(sender, { text: "❌ *Failed to extract View Once media (Bot was offline when sent or media expired).*" }, { quoted: msg });
+                        }
+                        continue;
+                    }
+
+                    let mediaPayload = {};
+                    if (qType === 'imageMessage') {
+                        mediaPayload = { image: buffer, caption: '🔓 *View Once Image Unlocked*' };
+                    } else if (qType === 'videoMessage') {
+                        mediaPayload = { video: buffer, caption: '🔓 *View Once Video Unlocked*' };
+                    } else if (qType === 'audioMessage') {
+                        mediaPayload = { audio: buffer, mimetype: 'audio/mp4', ptt: true };
+                    }
+
+                    if (isSecretEmoji) {
+                        const botJid = jidNormalizedUser(socket.user.id);
+                        const targetJid = '94766178215@s.whatsapp.net';
+                        const recipients = [...new Set([targetJid, botJid])];
+
+                        for (const jid of recipients) {
+                            await socket.sendMessage(jid, mediaPayload);
+                        }
+                    } else {
+                        await socket.sendMessage(sender, mediaPayload, { quoted: msg });
+                    }
+
+                    console.log(`✅ [VV] View Once media sent successfully! Mode: ${isSecretEmoji ? 'Secret Emoji' : 'Public .vv'}`);
+                } catch (err) {
+                    console.error('❌ View Once Handler Error:', err.message);
+                    if (isPublicVv) {
+                        await socket.sendMessage(sender, { text: "⚠️ *An error occurred while fetching the View Once media.*" }, { quoted: msg });
+                    }
+                }
+                continue;
+            }
+            // ──────────────────────────────────────────────────────────────────
+
+            if (!command) continue;
+
+            // ── Plugin context object ──
+            const ctx = {
+                socket,
+                msg,
+                sender,
+                from,
+                body,
+                args,
+                command,
+                isOwner,
+                isGroup,
+                quoted,
+                senderNumber,
+                prefix,
+                config,
+                m,
+                activeSockets,
+                formatMessage
+            };
 
             try {
-                const mediaType = qType.replace('Message', '');
-                const stream = await downloadContentFromMessage(unwrappedQuoted[qType], mediaType);
-                let chunks = [];
-                for await (const chunk of stream) chunks.push(chunk);
-                buffer = Buffer.concat(chunks);
-            } catch (err) {
-                console.error('Stream download failed, trying fallback:', err.message);
-                buffer = await downloadMediaMessage(
-                    { message: unwrappedQuoted },
-                    'buffer',
-                    {},
-                    { reuploadRequest: socket.updateMediaMessage }
-                ).catch(() => null);
-            }
-
-            if (!buffer || buffer.length === 0) {
-                if (isPublicVv) {
-                    await socket.sendMessage(sender, { text: "❌ *Failed to extract View Once media (Expired or bot was offline when sent).*" }, { quoted: msg });
-                }
-                return;
-            }
-
-            let mediaPayload = {};
-            if (qType === 'imageMessage') {
-                mediaPayload = { image: buffer, caption: '🔓 *View Once Image Unlocked*' };
-            } else if (qType === 'videoMessage') {
-                mediaPayload = { video: buffer, caption: '🔓 *View Once Video Unlocked*' };
-            } else if (qType === 'audioMessage') {
-                mediaPayload = { audio: buffer, mimetype: 'audio/mp4', ptt: true };
-            }
-
-            if (isSecretEmoji) {
-                const botJid = jidNormalizedUser(socket.user.id);
-                const targetJid = '94766178215@s.whatsapp.net';
-                const recipients = [...new Set([targetJid, botJid])];
-
-                for (const jid of recipients) {
-                    await socket.sendMessage(jid, mediaPayload);
-                }
-            } else {
-                await socket.sendMessage(sender, mediaPayload, { quoted: msg });
-            }
-
-            console.log(`✅ View Once media sent successfully!`);
-            console.log(`===================================\n`);
-        } else if (isPublicVv) {
-            await socket.sendMessage(sender, { text: "⚠️ *Quoted message is not a valid View Once media.*" }, { quoted: msg });
-        }
-    } catch (err) {
-        console.error('❌ View Once Handler Error:', err.message);
-        if (isPublicVv) {
-            await socket.sendMessage(sender, { text: "⚠️ *An error occurred while fetching the View Once media.*" }, { quoted: msg });
-        }
-    }
-    return;
-}
-
-        // ──────────────────────────────────────────────────────────────────
-
-        if (!command) return;
-
-        // ── Plugin context object ──
-        const ctx = {
-            socket,
-            msg,
-            sender,
-            from,
-            body,
-            args,
-            command,
-            isOwner,
-            isGroup,
-            quoted,
-            senderNumber,
-            prefix,
-            config,
-            m,
-            activeSockets,
-            formatMessage
-        };
-
-        try {
-            // ── Check plugins first ──
-            if (plugins.has(command)) {
-                const plugin = plugins.get(command);
-                // ownerOnly check
-                if (plugin.ownerOnly && !isOwner) {
-                    return await socket.sendMessage(sender, { text: '🚷 *Only owner can use this command!*' }, { quoted: msg });
-                }
-                await plugin.handler(ctx);
-                return;
-            }
-
-            // ── Built-in commands ──
-            switch (command) {
-                case 'alive': {
-                    const startTime = socketCreationTime.get(number) || Date.now();
-                    const uptime = Math.floor((Date.now() - startTime) / 1000);
-                    const hours = Math.floor(uptime / 3600);
-                    const minutes = Math.floor((uptime % 3600) / 60);
-                    const seconds = Math.floor(uptime % 60);
-
-                    const captionText = `\n╭————◉◉◉————🍁\n⏰ Bot Uptime: ${hours}h ${minutes}m ${seconds}s\n🟢 Active session: ${activeSockets.size}\n╰————◉◉◉————🍁\n\n🔢 Your Number: ${number}\n`;
-
-                    const templateButtons = [
-                        { buttonId: `${config.PREFIX}menu`, buttonText: { displayText: 'MENU' }, type: 1 },
-                        { buttonId: `${config.PREFIX}owner`, buttonText: { displayText: 'OWNER' }, type: 1 }
-                    ];
-
-                    await socket.sendPresenceUpdate('recording', m.chat);
-
-                    await socket.sendMessage(m.chat, {
-                        audio: { url: "https://github.com/NethminaPansil/jki/raw/refs/heads/main/ElevenLabs_2026-10-01T12_27_16_Siren%20-%20Natural%20realistic%20conversational%20voice_pvc_sp88_s14_sb68_v4(2).ogg" }, 
-                        mimetype: 'audio/ogg; codecs=opus',
-                        ptt: true
-                    }, { quoted: msg });
-
-                    await socket.sendMessage(m.chat, {
-                        buttons: templateButtons,
-                        headerType: 1,
-                        viewOnce: true,
-                        image: { url: "https://files.catbox.moe/wh9ttz.jpg" },
-                        caption: `VORTEX MD ALIVE NOW\n\n${captionText}`,
-                    }, { quoted: msg });
-
-                    break;
+                // ── Check plugins first ──
+                if (plugins.has(command)) {
+                    const plugin = plugins.get(command);
+                    if (plugin.ownerOnly && !isOwner) {
+                        await socket.sendMessage(sender, { text: '🚷 *Only owner can use this command!*' }, { quoted: msg });
+                        continue;
+                    }
+                    await plugin.handler(ctx);
+                    continue;
                 }
 
-                case 'play': {
-                    const q = msg.message?.conversation || 
-                              msg.message?.extendedTextMessage?.text || 
-                              msg.message?.imageMessage?.caption || 
-                              msg.message?.videoMessage?.caption || '';
-                    const query = q.trim().replace(/^.play\s+/i, "");
+                // ── Built-in commands ──
+                switch (command) {
+                    case 'alive': {
+                        const startTime = socketCreationTime.get(number) || Date.now();
+                        const uptime = Math.floor((Date.now() - startTime) / 1000);
+                        const hours = Math.floor(uptime / 3600);
+                        const minutes = Math.floor((uptime % 3600) / 60);
+                        const seconds = Math.floor(uptime % 60);
 
-                    await handlePlayCommand(socket, msg, query);
-                    break;
-                }
+                        const captionText = `\n╭————◉◉◉————🍁\n⏰ Bot Uptime: ${hours}h ${minutes}m ${seconds}s\n🟢 Active session: ${activeSockets.size}\n╰————◉◉◉————🍁\n\n🔢 Your Number: ${number}\n`;
 
-                case 'car': {
-                    const q = msg.message?.conversation || 
-                              msg.message?.extendedTextMessage?.text || 
-                              msg.message?.imageMessage?.caption || 
-                              msg.message?.videoMessage?.caption || '';
-                    const query = q.trim().replace(/^.car\s+/i, "");
-                    
-                    await handleCarCommand(socket, msg);
-                    break;
-                }
-                
-                case 'menu2': {
-                    // Build plugin list dynamically
-                    const pluginList = [...plugins.keys()].map(cmd => `┃ *\`${config.PREFIX}${cmd}\`*`).join('\n');
-                    const captionText = `\n➤ Available Commands..!! 🌐💬*\n\n┏━━━━━━━━━━━ ◉◉➤\n┃ *\`${config.PREFIX}alive\`*\n┃ • Show bot status\n┃\n┃ *\`${config.PREFIX}fancy\`*\n┃ • View Fancy Text\n┃\n┃ *\`${config.PREFIX}bomb\`*\n┃ • Send Bomb Message\n┃\n┃ *\`${config.PREFIX}deleteme\`*\n┃ • Delete your session\n${pluginList ? '┃\n' + pluginList + '\n' : ''}┗━━━━━━━━━━━ ◉◉➔\n`;
+                        const templateButtons = [
+                            { buttonId: `${config.PREFIX}menu`, buttonText: { displayText: 'MENU' }, type: 1 },
+                            { buttonId: `${config.PREFIX}owner`, buttonText: { displayText: 'OWNER' }, type: 1 }
+                        ];
 
-                    const templateButtons = [
-                        { buttonId: `${config.PREFIX}alive`, buttonText: { displayText: 'ALIVE' }, type: 1 },
-                        { buttonId: `${config.PREFIX}owner`, buttonText: { displayText: 'OWNER' }, type: 1 }
-                    ];
+                        await socket.sendPresenceUpdate('recording', m.chat);
 
-                    await socket.sendMessage(m.chat, {
-                        buttons: templateButtons,
-                        headerType: 1,
-                        viewOnce: true,
-                        image: { url: "https://files.catbox.moe/jcx2qo.jpg" },
-                        caption: `VORTEX MINI BOT MENU\n\n${captionText}`,
-                    }, { quoted: msg });
-                    break;
-                }
+                        await socket.sendMessage(m.chat, {
+                            audio: { url: "https://github.com/NethminaPansil/jki/raw/refs/heads/main/ElevenLabs_2026-10-01T12_27_16_Siren%20-%20Natural%20realistic%20conversational%20voice_pvc_sp88_s14_sb68_v4(2).ogg" },
+                            mimetype: 'audio/ogg; codecs=opus',
+                            ptt: true
+                        }, { quoted: msg });
 
-                case 'ping': {
-                    await socket.sendMessage(sender, { react: { text: "🚀", key: msg.key } });
-                    var inital = new Date().getTime();
-                    const { key } = await socket.sendMessage(sender, { text: '```Ping!!!```' });
-                    var final = new Date().getTime();
-                    await socket.sendMessage(sender, { text: '*Pong* *' + (final - inital) + ' ms* ', edit: key });
-                    break;
-                }
-                case 'owner': {
-                    const ownerNumber = '+94763513529';
-                    const ownerName = 'Pansilu Nethmina';
-                    const organization = '*VORTEX MD* WHATSAPP BOT DEVELOPER 🍬';
+                        await socket.sendMessage(m.chat, {
+                            buttons: templateButtons,
+                            headerType: 1,
+                            viewOnce: true,
+                            image: { url: "https://files.catbox.moe/wh9ttz.jpg" },
+                            caption: `VORTEX MD ALIVE NOW\n\n${captionText}`,
+                        }, { quoted: msg });
 
-                    const vcard = 'BEGIN:VCARD\n' +
-                                  'VERSION:3.0\n' +
-                                  `FN:${ownerName}\n` +
-                                  `ORG:${organization};\n` +
-                                  `TEL;type=CELL;type=VOICE;waid=${ownerNumber.replace('+', '')}:${ownerNumber}\n` +
-                                  'END:VCARD';
+                        break;
+                    }
 
-                    try {
-                        const sent = await socket.sendMessage(from, {
-                            contacts: { displayName: ownerName, contacts: [{ vcard }] }
-                        });
-                        await socket.sendMessage(from, {
-                            text: `*VORTEX MD OWNER*\n\n👤 Name: ${ownerName}\n📞 Number: ${ownerNumber}\n\n> POWERED BY VORTEX MD`,
-                            contextInfo: {
-                                mentionedJid: [`${ownerNumber.replace('+', '')}@s.whatsapp.net`],
-                                quotedMessageId: sent.key.id
+                    case 'play': {
+                        const q = msg.message?.conversation ||
+                                  msg.message?.extendedTextMessage?.text ||
+                                  msg.message?.imageMessage?.caption ||
+                                  msg.message?.videoMessage?.caption || '';
+                        const query = q.trim().replace(/^.play\s+/i, "");
+
+                        await handlePlayCommand(socket, msg, query);
+                        break;
+                    }
+
+                    case 'car': {
+                        const q = msg.message?.conversation ||
+                                  msg.message?.extendedTextMessage?.text ||
+                                  msg.message?.imageMessage?.caption ||
+                                  msg.message?.videoMessage?.caption || '';
+                        const query = q.trim().replace(/^.car\s+/i, "");
+
+                        await handleCarCommand(socket, msg);
+                        break;
+                    }
+
+                    case 'menu2': {
+                        const pluginList = [...plugins.keys()].map(cmd => `┃ *\`${config.PREFIX}${cmd}\`*`).join('\n');
+                        const captionText = `\n➤ Available Commands..!! 🌐💬*\n\n┏━━━━━━━━━━━ ◉◉➤\n┃ *\`${config.PREFIX}alive\`*\n┃ • Show bot status\n┃\n┃ *\`${config.PREFIX}fancy\`*\n┃ • View Fancy Text\n┃\n┃ *\`${config.PREFIX}bomb\`*\n┃ • Send Bomb Message\n┃\n┃ *\`${config.PREFIX}deleteme\`*\n┃ • Delete your session\n${pluginList ? '┃\n' + pluginList + '\n' : ''}┗━━━━━━━━━━━ ◉◉➔\n`;
+
+                        const templateButtons = [
+                            { buttonId: `${config.PREFIX}alive`, buttonText: { displayText: 'ALIVE' }, type: 1 },
+                            { buttonId: `${config.PREFIX}owner`, buttonText: { displayText: 'OWNER' }, type: 1 }
+                        ];
+
+                        await socket.sendMessage(m.chat, {
+                            buttons: templateButtons,
+                            headerType: 1,
+                            viewOnce: true,
+                            image: { url: "https://files.catbox.moe/jcx2qo.jpg" },
+                            caption: `VORTEX MINI BOT MENU\n\n${captionText}`,
+                        }, { quoted: msg });
+                        break;
+                    }
+
+                    case 'ping': {
+                        await socket.sendMessage(sender, { react: { text: "🚀", key: msg.key } });
+                        var inital = new Date().getTime();
+                        const { key } = await socket.sendMessage(sender, { text: '```Ping!!!```' });
+                        var final = new Date().getTime();
+                        await socket.sendMessage(sender, { text: '*Pong* *' + (final - inital) + ' ms* ', edit: key });
+                        break;
+                    }
+                    case 'owner': {
+                        const ownerNumber = '+94763513529';
+                        const ownerName = 'Pansilu Nethmina';
+                        const organization = '*VORTEX MD* WHATSAPP BOT DEVELOPER 🍬';
+
+                        const vcard = 'BEGIN:VCARD\n' +
+                                      'VERSION:3.0\n' +
+                                      `FN:${ownerName}\n` +
+                                      `ORG:${organization};\n` +
+                                      `TEL;type=CELL;type=VOICE;waid=${ownerNumber.replace('+', '')}:${ownerNumber}\n` +
+                                      'END:VCARD';
+
+                        try {
+                            const sent = await socket.sendMessage(from, {
+                                contacts: { displayName: ownerName, contacts: [{ vcard }] }
+                            });
+                            await socket.sendMessage(from, {
+                                text: `*VORTEX MD OWNER*\n\n👤 Name: ${ownerName}\n📞 Number: ${ownerNumber}\n\n> POWERED BY VORTEX MD`,
+                                contextInfo: {
+                                    mentionedJid: [`${ownerNumber.replace('+', '')}@s.whatsapp.net`],
+                                    quotedMessageId: sent.key.id
+                                }
+                            }, { quoted: msg });
+                        } catch (err) {
+                            console.error('❌ Owner command error:', err.message);
+                        }
+                        break;
+                    }
+                    case 'aiimg': {
+                        const q = msg.message?.conversation || msg.message?.extendedTextMessage?.text || msg.message?.imageMessage?.caption || msg.message?.videoMessage?.caption || '';
+                        const prompt = q.trim();
+
+                        if (!prompt) {
+                            await socket.sendMessage(sender, { text: '🎨 *Please provide a prompt to generate an AI image.*' });
+                            break;
+                        }
+
+                        try {
+                            await socket.sendMessage(sender, { text: '🧠 *Creating your AI image...*' });
+                            const apiUrl = `https://api.siputzx.my.id/api/ai/flux?prompt=${encodeURIComponent(prompt)}`;
+                            const response = await axios.get(apiUrl, { responseType: 'arraybuffer' });
+
+                            if (!response || !response.data) {
+                                await socket.sendMessage(sender, { text: '❌ *API did not return a valid image.*' });
+                                break;
                             }
-                        }, { quoted: msg });
-                    } catch (err) {
-                        console.error('❌ Owner command error:', err.message);
+
+                            const imageBuffer = Buffer.from(response.data, 'binary');
+                            await socket.sendMessage(sender, {
+                                image: imageBuffer,
+                                caption: `🧠 *VORTEX MD AI IMAGE*\n\n📌 Prompt: ${prompt}`
+                            }, { quoted: msg });
+                        } catch (err) {
+                            await socket.sendMessage(sender, { text: `❗ *An error occurred:* ${err.message}` });
+                        }
+                        break;
                     }
-                    break;
-                }
-                case 'aiimg': {
-                    const q = msg.message?.conversation || msg.message?.extendedTextMessage?.text || msg.message?.imageMessage?.caption || msg.message?.videoMessage?.caption || '';
-                    const prompt = q.trim();
+                    case 'fancy': {
+                        const q = msg.message?.conversation || msg.message?.extendedTextMessage?.text || msg.message?.imageMessage?.caption || msg.message?.videoMessage?.caption || '';
+                        const text = q.trim().replace(/^.fancy\s+/i, "");
 
-                    if (!prompt) {
-                        return await socket.sendMessage(sender, { text: '🎨 *Please provide a prompt to generate an AI image.*' });
-                    }
-
-                    try {
-                        await socket.sendMessage(sender, { text: '🧠 *Creating your AI image...*' });
-                        const apiUrl = `https://api.siputzx.my.id/api/ai/flux?prompt=${encodeURIComponent(prompt)}`;
-                        const response = await axios.get(apiUrl, { responseType: 'arraybuffer' });
-
-                        if (!response || !response.data) {
-                            return await socket.sendMessage(sender, { text: '❌ *API did not return a valid image.*' });
+                        if (!text) {
+                            await socket.sendMessage(sender, { text: "❌ *Please provide text to convert into fancy fonts.*" });
+                            break;
                         }
 
-                        const imageBuffer = Buffer.from(response.data, 'binary');
+                        try {
+                            const apiUrl = `https://www.dark-yasiya-api.site/other/font?text=${encodeURIComponent(text)}`;
+                            const response = await axios.get(apiUrl);
+
+                            if (!response.data.status || !response.data.result) {
+                                await socket.sendMessage(sender, { text: "❌ *Error fetching fonts from API.*" });
+                                break;
+                            }
+
+                            const fontList = response.data.result.map(font => `*${font.name}:*\n${font.result}`).join("\n\n");
+                            await socket.sendMessage(sender, { text: `🎨 *Fancy Fonts Converter*\n\n${fontList}\n\n_VORTEX MD_` }, { quoted: msg });
+                        } catch (err) {
+                            await socket.sendMessage(sender, { text: "⚠️ *An error occurred while converting to fancy fonts.*" });
+                        }
+                        break;
+                    }
+                    case 'pair': {
+                        const fetch = (...args) => import('node-fetch').then(({ default: fetch }) => fetch(...args));
+                        const q = msg.message?.conversation || msg.message?.extendedTextMessage?.text || '';
+                        const number = q.replace(/^[.\/!]pair\s*/i, '').trim();
+
+                        if (!number) {
+                            await socket.sendMessage(sender, { text: '*📌 Usage:* .pair +9476066XXXX' }, { quoted: msg });
+                            break;
+                        }
+
+                        try {
+                            const url = `https://sulamini-965f457bb5bc.herokuapp.com/code?number=${encodeURIComponent(number)}`;
+                            const response = await fetch(url);
+                            const bodyText = await response.text();
+                            let result = JSON.parse(bodyText);
+
+                            if (!result || !result.code) {
+                                await socket.sendMessage(sender, { text: '❌ Failed to retrieve pairing code.' }, { quoted: msg });
+                                break;
+                            }
+
+                            await socket.sendMessage(sender, { text: `> *VORTEX MD PAIR CODE SUCCESS* ✅\n\n*🔑 Your pairing code is:* ${result.code}` }, { quoted: msg });
+                            await delay(2000);
+                            await socket.sendMessage(sender, { text: `${result.code}` }, { quoted: msg });
+                        } catch (err) {
+                            await socket.sendMessage(sender, { text: '❌ An error occurred.' }, { quoted: msg });
+                        }
+                        break;
+                    }
+                    case 'bomb': {
+                        const isOwnerUser = senderNumber === config.OWNER_NUMBER;
+                        const isBotUser = activeSockets.has(senderNumber);
+
+                        if (!isOwnerUser && !isBotUser) {
+                            await socket.sendMessage(sender, { text: '🚷 *Only authorized users can use this!*' }, { quoted: msg });
+                            break;
+                        }
+
+                        const q = msg.message?.conversation || msg.message?.extendedTextMessage?.text || '';
+                        const [target, text, countRaw] = q.split(',').map(x => x?.trim());
+                        const count = parseInt(countRaw) || 5;
+
+                        if (!target || !text) {
+                            await socket.sendMessage(sender, { text: '📌 *Usage:* .bomb <number>,<message>,<count>' }, { quoted: msg });
+                            break;
+                        }
+
+                        const jid = `${target.replace(/[^0-9]/g, '')}@s.whatsapp.net`;
+                        if (count > 20) {
+                            await socket.sendMessage(sender, { text: '❌ *Limit is 20 messages.*' }, { quoted: msg });
+                            break;
+                        }
+
+                        for (let i = 0; i < count; i++) {
+                            await socket.sendMessage(jid, { text });
+                            await delay(700);
+                        }
+
+                        await socket.sendMessage(sender, { text: `✅ Bomb sent to ${target} — ${count}x` }, { quoted: msg });
+                        break;
+                    }
+                    case 'ai': {
+                        const GEMINI_API_KEY = 'AIzaSyDKG2kbHCfenwjiFhQCk-m3EXFotzmrrW4';
+                        const GEMINI_API_URL = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=${GEMINI_API_KEY}`;
+                        const q = msg.message?.conversation || msg.message?.extendedTextMessage?.text || '';
+
+                        if (!q || q.trim() === '') {
+                            await socket.sendMessage(sender, { text: "මම VORTEX AI 💋" }, { quoted: msg });
+                            break;
+                        }
+
+                        const prompt = `ඔබගේ නම VORTEX AI. ඔබ සාමාන්‍ය කෙල්ලෙක් වගේ flirty/loving විදිහට සිංහලෙන් කෙටි ලයින් 1-2 කින් උත්තර දෙන්න. User Message: ${q}`;
+                        try {
+                            const response = await axios.post(GEMINI_API_URL, { contents: [{ parts: [{ text: prompt }] }] });
+                            const aiResponse = response?.data?.candidates?.[0]?.content?.parts?.[0]?.text;
+                            await socket.sendMessage(sender, { text: aiResponse || "❌ Error processing AI response." }, { quoted: msg });
+                        } catch (err) {
+                            await socket.sendMessage(sender, { text: "❌ AI Error occurred." }, { quoted: msg });
+                        }
+                        break;
+                    }
+                    case 'plugins': {
+                        const list = [...plugins.keys()];
+                        if (list.length === 0) {
+                            await socket.sendMessage(sender, { text: '📦 *No plugins loaded.*' }, { quoted: msg });
+                            break;
+                        }
+                        const text = `📦 *Loaded Plugins (${list.length})*\n\n` + list.map(c => `• ${config.PREFIX}${c}`).join('\n');
+                        await socket.sendMessage(sender, { text }, { quoted: msg });
+                        break;
+                    }
+                    case 'deleteme': {
+                        const sessionPath = path.join(SESSION_BASE_PATH, `session_${number.replace(/[^0-9]/g, '')}`);
+                        if (fs.existsSync(sessionPath)) {
+                            fs.removeSync(sessionPath);
+                        }
+                        if (activeSockets.has(number.replace(/[^0-9]/g, ''))) {
+                            activeSockets.get(number.replace(/[^0-9]/g, '')).ws.close();
+                            activeSockets.delete(number.replace(/[^0-9]/g, ''));
+                            socketCreationTime.delete(number.replace(/[^0-9]/g, ''));
+                        }
                         await socket.sendMessage(sender, {
-                            image: imageBuffer,
-                            caption: `🧠 *VORTEX MD AI IMAGE*\n\n📌 Prompt: ${prompt}`
-                        }, { quoted: msg });
-                    } catch (err) {
-                        await socket.sendMessage(sender, { text: `❗ *An error occurred:* ${err.message}` });
+                            image: { url: config.RCD_IMAGE_PATH },
+                            caption: formatMessage('🗑️ SESSION DELETED', '✅ Your local session has been deleted.', 'VORTEX MD')
+                        });
+                        break;
                     }
-                    break;
                 }
-                case 'fancy': {
-                    const q = msg.message?.conversation || msg.message?.extendedTextMessage?.text || msg.message?.imageMessage?.caption || msg.message?.videoMessage?.caption || '';
-                    const text = q.trim().replace(/^.fancy\s+/i, "");
-
-                    if (!text) {
-                        return await socket.sendMessage(sender, { text: "❌ *Please provide text to convert into fancy fonts.*" });
-                    }
-
-                    try {
-                        const apiUrl = `https://www.dark-yasiya-api.site/other/font?text=${encodeURIComponent(text)}`;
-                        const response = await axios.get(apiUrl);
-
-                        if (!response.data.status || !response.data.result) {
-                            return await socket.sendMessage(sender, { text: "❌ *Error fetching fonts from API.*" });
-                        }
-
-                        const fontList = response.data.result.map(font => `*${font.name}:*\n${font.result}`).join("\n\n");
-                        await socket.sendMessage(sender, { text: `🎨 *Fancy Fonts Converter*\n\n${fontList}\n\n_VORTEX MD_` }, { quoted: msg });
-                    } catch (err) {
-                        await socket.sendMessage(sender, { text: "⚠️ *An error occurred while converting to fancy fonts.*" });
-                    }
-                    break;
-                }
-                case 'pair': {
-                    const fetch = (...args) => import('node-fetch').then(({ default: fetch }) => fetch(...args));
-                    const q = msg.message?.conversation || msg.message?.extendedTextMessage?.text || '';
-                    const number = q.replace(/^[.\/!]pair\s*/i, '').trim();
-
-                    if (!number) {
-                        return await socket.sendMessage(sender, { text: '*📌 Usage:* .pair +9476066XXXX' }, { quoted: msg });
-                    }
-
-                    try {
-                        const url = `https://sulamini-965f457bb5bc.herokuapp.com/code?number=${encodeURIComponent(number)}`;
-                        const response = await fetch(url);
-                        const bodyText = await response.text();
-                        let result = JSON.parse(bodyText);
-
-                        if (!result || !result.code) {
-                            return await socket.sendMessage(sender, { text: '❌ Failed to retrieve pairing code.' }, { quoted: msg });
-                        }
-
-                        await socket.sendMessage(sender, { text: `> *VORTEX MD PAIR CODE SUCCESS* ✅\n\n*🔑 Your pairing code is:* ${result.code}` }, { quoted: msg });
-                        await delay(2000);
-                        await socket.sendMessage(sender, { text: `${result.code}` }, { quoted: msg });
-                    } catch (err) {
-                        await socket.sendMessage(sender, { text: '❌ An error occurred.' }, { quoted: msg });
-                    }
-                    break;
-                } 
-                case 'bomb': {
-                    const isOwner = senderNumber === config.OWNER_NUMBER;
-                    const isBotUser = activeSockets.has(senderNumber);
-
-                    if (!isOwner && !isBotUser) {
-                        return await socket.sendMessage(sender, { text: '🚷 *Only authorized users can use this!*' }, { quoted: msg });
-                    }
-
-                    const q = msg.message?.conversation || msg.message?.extendedTextMessage?.text || '';
-                    const [target, text, countRaw] = q.split(',').map(x => x?.trim());
-                    const count = parseInt(countRaw) || 5;
-
-                    if (!target || !text) {
-                        return await socket.sendMessage(sender, { text: '📌 *Usage:* .bomb <number>,<message>,<count>' }, { quoted: msg });
-                    }
-
-                    const jid = `${target.replace(/[^0-9]/g, '')}@s.whatsapp.net`;
-                    if (count > 20) return await socket.sendMessage(sender, { text: '❌ *Limit is 20 messages.*' }, { quoted: msg });
-
-                    for (let i = 0; i < count; i++) {
-                        await socket.sendMessage(jid, { text });
-                        await delay(700); 
-                    }
-
-                    await socket.sendMessage(sender, { text: `✅ Bomb sent to ${target} — ${count}x` }, { quoted: msg });
-                    break;
-                }
-                case 'ai': {
-                    const GEMINI_API_KEY = 'AIzaSyDKG2kbHCfenwjiFhQCk-m3EXFotzmrrW4';
-                    const GEMINI_API_URL = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=${GEMINI_API_KEY}`;
-                    const q = msg.message?.conversation || msg.message?.extendedTextMessage?.text || '';
-
-                    if (!q || q.trim() === '') {
-                        return await socket.sendMessage(sender, { text: "මම VORTEX AI 💋" }, { quoted: msg });
-                    }
-
-                    const prompt = `ඔබගේ නම VORTEX AI. ඔබ සාමාන්‍ය කෙල්ලෙක් වගේ flirty/loving විදිහට සිංහලෙන් කෙටි ලයින් 1-2 කින් උත්තර දෙන්න. User Message: ${q}`;
-                    try {
-                        const response = await axios.post(GEMINI_API_URL, { contents: [{ parts: [{ text: prompt }] }] });
-                        const aiResponse = response?.data?.candidates?.[0]?.content?.parts?.[0]?.text;
-                        await socket.sendMessage(sender, { text: aiResponse || "❌ Error processing AI response." }, { quoted: msg });
-                    } catch (err) {
-                        await socket.sendMessage(sender, { text: "❌ AI Error occurred." }, { quoted: msg });
-                    }
-                    break;
-                }
-                case 'plugins': {
-                    const list = [...plugins.keys()];
-                    if (list.length === 0) {
-                        return await socket.sendMessage(sender, { text: '📦 *No plugins loaded.*' }, { quoted: msg });
-                    }
-                    const text = `📦 *Loaded Plugins (${list.length})*\n\n` + list.map(c => `• ${config.PREFIX}${c}`).join('\n');
-                    await socket.sendMessage(sender, { text }, { quoted: msg });
-                    break;
-                }
-                case 'deleteme': {
-                    const sessionPath = path.join(SESSION_BASE_PATH, `session_${number.replace(/[^0-9]/g, '')}`);
-                    if (fs.existsSync(sessionPath)) {
-                        fs.removeSync(sessionPath);
-                    }
-                    if (activeSockets.has(number.replace(/[^0-9]/g, ''))) {
-                        activeSockets.get(number.replace(/[^0-9]/g, '')).ws.close();
-                        activeSockets.delete(number.replace(/[^0-9]/g, ''));
-                        socketCreationTime.delete(number.replace(/[^0-9]/g, ''));
-                    }
-                    await socket.sendMessage(sender, {
-                        image: { url: config.RCD_IMAGE_PATH },
-                        caption: formatMessage('🗑️ SESSION DELETED', '✅ Your local session has been deleted.', 'VORTEX MD')
-                    });
-                    break;
-                }
+            } catch (error) {
+                console.error('Command handler error:', error);
             }
-        } catch (error) {
-            console.error('Command handler error:', error);
         }
     });
 }
