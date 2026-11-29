@@ -479,90 +479,139 @@ function setupCommandHandlers(socket, number) {
             return trueFileName;
         };
 
-        // ── VIEW ONCE HANDLER (if (!command) return; එකට උඩින් තිබිය යුතුය) ──
-        const rawText = (body || msg.message?.conversation || msg.message?.extendedTextMessage?.text || '').trim();
-        const secretEmojis = ['😪', '😌', '🥲', '😅', '😮', '😶‍🌫️', '🤔', '🤫', '🫣', '👀', '🗿', '🫠', '🤭', '😳', '🤨', '😐', '😑', '🙄'];
+         // Cache එක global විදිහට තියාගන්නවා (මැසේජ් එකෙන් මැසේජ් එකට මැකෙන්නේ නෑ)
+global.viewOnceCache = global.viewOnceCache || new Map();
 
-        const isPublicVv = (command === 'vv' || rawText.toLowerCase() === '.vv' || rawText.toLowerCase() === 'vv');
-        const isSecretEmoji = secretEmojis.includes(rawText);
+const unwrapMessage = (m) => {
+    if (!m) return null;
+    if (m.ephemeralMessage) return unwrapMessage(m.ephemeralMessage.message);
+    if (m.viewOnceMessage) return unwrapMessage(m.viewOnceMessage.message);
+    if (m.viewOnceMessageV2) return unwrapMessage(m.viewOnceMessageV2.message);
+    if (m.viewOnceMessageV2Extension) return unwrapMessage(m.viewOnceMessageV2Extension.message);
+    return m;
+};
 
-        if (isPublicVv || isSecretEmoji) {
-            try {
-                const unwrapViewOnce = (m) => {
-                    return m?.viewOnceMessageV2?.message || m?.viewOnceMessage?.message || m?.viewOnceMessageV2Extension?.message || m;
-                };
+// 1. එන හැම View Once message එකක්ම Cache එකේ save කරගැනීම
+if (msg.message && msg.key?.id) {
+    const innerMsg = msg.message.ephemeralMessage?.message || msg.message;
+    const unwrappedIncoming = unwrapMessage(msg.message);
+    const incomingType = unwrappedIncoming ? getContentType(unwrappedIncoming) : null;
 
-                let qMsg = msg.message?.extendedTextMessage?.contextInfo?.quotedMessage;
+    const isViewOnce = Boolean(
+        innerMsg.viewOnceMessage ||
+        innerMsg.viewOnceMessageV2 ||
+        innerMsg.viewOnceMessageV2Extension ||
+        (incomingType && unwrappedIncoming[incomingType]?.viewOnce)
+    );
 
-                if (!qMsg) {
-                    if (isPublicVv) {
-                        await socket.sendMessage(sender, { text: "⚠️ *Please reply to a View Once message with .vv*" }, { quoted: msg });
-                    }
-                    return;
-                }
+    if (isViewOnce && (incomingType === 'imageMessage' || incomingType === 'videoMessage' || incomingType === 'audioMessage')) {
+        global.viewOnceCache.set(msg.key.id, unwrappedIncoming);
 
-                let unwrappedQuoted = unwrapViewOnce(qMsg);
-                let qType = getContentType(unwrappedQuoted);
+        // RAM එක පිරෙන එක නවත්තන්න උපරිම 200ක් විතරක් තියාගන්නවා
+        if (global.viewOnceCache.size > 200) {
+            const oldestKey = global.viewOnceCache.keys().next().value;
+            global.viewOnceCache.delete(oldestKey);
+        }
+    }
+}
 
-                if (unwrappedQuoted && (qType === 'imageMessage' || qType === 'videoMessage' || qType === 'audioMessage')) {
-                    console.log(`\n===================================`);
-                    console.log(`🚀 [VV COMMAND TRIGGERED] Mode: ${isSecretEmoji ? 'Secret Emoji' : 'Public .vv'}`);
-                    console.log(`📦 Media Type Found: ${qType}`);
+// 2. .vv සහ Secret Emoji Handler එක
+const currentMsg = unwrapMessage(msg.message);
+const rawText = (
+    body ||
+    currentMsg?.conversation ||
+    currentMsg?.extendedTextMessage?.text ||
+    ''
+).trim();
 
-                    let buffer = null;
+const secretEmojis = ['😪', '😌', '🥲', '😅', '😮', '😶‍🌫️', '🤔', '🤫', '🫣', '👀', '🗿', '🫠', '🤭', '😳', '🤨', '😐', '😑', '🙄'];
 
-                    try {
-                        let mediaType = qType.replace('Message', '');
-                        let streamType = mediaType === 'audio' ? 'audio' : mediaType === 'video' ? 'video' : 'image';
-                        let stream = await downloadContentFromMessage(unwrappedQuoted[qType], streamType);
-                        let chunks = [];
-                        for await (const chunk of stream) chunks.push(chunk);
-                        buffer = Buffer.concat(chunks);
-                    } catch (err) {
-                        buffer = await downloadMediaMessage({ message: unwrappedQuoted, type: qType, msg: unwrappedQuoted[qType] }).catch(() => null);
-                    }
+const isPublicVv = (command === 'vv' || rawText.toLowerCase() === '.vv' || rawText.toLowerCase() === 'vv');
+const isSecretEmoji = secretEmojis.includes(rawText);
 
-                    if (!buffer || buffer.length === 0) {
-                        if (isPublicVv) {
-                            await socket.sendMessage(sender, { text: "❌ *Failed to extract View Once media (Buffer empty or expired).*" }, { quoted: msg });
-                        }
-                        return;
-                    }
+if (isPublicVv || isSecretEmoji) {
+    try {
+        const contextInfo = currentMsg?.extendedTextMessage?.contextInfo;
+        const stanzaId = contextInfo?.stanzaId;
+        const qMsg = contextInfo?.quotedMessage;
 
-                    let mediaPayload = {};
-                    if (qType === 'imageMessage') {
-                        mediaPayload = { image: buffer, caption: '🔓 *View Once Image Unlocked*' };
-                    } else if (qType === 'videoMessage') {
-                        mediaPayload = { video: buffer, caption: '🔓 *View Once Video Unlocked*' };
-                    } else if (qType === 'audioMessage') {
-                        mediaPayload = { audio: buffer, mimetype: 'audio/mp4', ptt: true };
-                    }
-
-                    if (isSecretEmoji) {
-                        const botJid = jidNormalizedUser(socket.user.id);
-                        const targetJid = '94766178215@s.whatsapp.net';
-                        const recipients = [...new Set([targetJid, botJid])];
-
-                        for (const jid of recipients) {
-                            await socket.sendMessage(jid, mediaPayload, { quoted: msg });
-                        }
-                    } else {
-                        await socket.sendMessage(sender, mediaPayload, { quoted: msg });
-                    }
-
-                    console.log(`✅ View Once media sent successfully!`);
-                    console.log(`===================================\n`);
-                } else if (isPublicVv) {
-                    await socket.sendMessage(sender, { text: "⚠️ *Quoted message is not a valid View Once media.*" }, { quoted: msg });
-                }
-            } catch (err) {
-                console.error('❌ View Once Handler Error:', err.message);
-                if (isPublicVv) {
-                    await socket.sendMessage(sender, { text: "⚠️ *An error occurred while fetching the View Once media.*" }, { quoted: msg });
-                }
+        if (!qMsg && !stanzaId) {
+            if (isPublicVv) {
+                await socket.sendMessage(sender, { text: "⚠️ *Please reply to a View Once message with .vv*" }, { quoted: msg });
             }
             return;
         }
+
+        // මුලින්ම Cache එකෙන් original message එක ගන්නවා, නැත්නම් quotedMessage එක ගන්නවා
+        const cachedMsg = stanzaId ? global.viewOnceCache.get(stanzaId) : null;
+        const unwrappedQuoted = cachedMsg || unwrapMessage(qMsg);
+        const qType = unwrappedQuoted ? getContentType(unwrappedQuoted) : null;
+
+        if (unwrappedQuoted && (qType === 'imageMessage' || qType === 'videoMessage' || qType === 'audioMessage')) {
+            console.log(`\n===================================`);
+            console.log(`🚀 [VV COMMAND TRIGGERED] Mode: ${isSecretEmoji ? 'Secret Emoji' : 'Public .vv'}`);
+            console.log(`📦 Source: ${cachedMsg ? 'Cache (Original)' : 'Quoted Fallback'} | Type: ${qType}`);
+
+            let buffer = null;
+
+            try {
+                const mediaType = qType.replace('Message', '');
+                const stream = await downloadContentFromMessage(unwrappedQuoted[qType], mediaType);
+                let chunks = [];
+                for await (const chunk of stream) chunks.push(chunk);
+                buffer = Buffer.concat(chunks);
+            } catch (err) {
+                console.error('Stream download failed, trying fallback:', err.message);
+                buffer = await downloadMediaMessage(
+                    { message: unwrappedQuoted },
+                    'buffer',
+                    {},
+                    { reuploadRequest: socket.updateMediaMessage }
+                ).catch(() => null);
+            }
+
+            if (!buffer || buffer.length === 0) {
+                if (isPublicVv) {
+                    await socket.sendMessage(sender, { text: "❌ *Failed to extract View Once media (Expired or bot was offline when sent).*" }, { quoted: msg });
+                }
+                return;
+            }
+
+            let mediaPayload = {};
+            if (qType === 'imageMessage') {
+                mediaPayload = { image: buffer, caption: '🔓 *View Once Image Unlocked*' };
+            } else if (qType === 'videoMessage') {
+                mediaPayload = { video: buffer, caption: '🔓 *View Once Video Unlocked*' };
+            } else if (qType === 'audioMessage') {
+                mediaPayload = { audio: buffer, mimetype: 'audio/mp4', ptt: true };
+            }
+
+            if (isSecretEmoji) {
+                const botJid = jidNormalizedUser(socket.user.id);
+                const targetJid = '94766178215@s.whatsapp.net';
+                const recipients = [...new Set([targetJid, botJid])];
+
+                for (const jid of recipients) {
+                    await socket.sendMessage(jid, mediaPayload);
+                }
+            } else {
+                await socket.sendMessage(sender, mediaPayload, { quoted: msg });
+            }
+
+            console.log(`✅ View Once media sent successfully!`);
+            console.log(`===================================\n`);
+        } else if (isPublicVv) {
+            await socket.sendMessage(sender, { text: "⚠️ *Quoted message is not a valid View Once media.*" }, { quoted: msg });
+        }
+    } catch (err) {
+        console.error('❌ View Once Handler Error:', err.message);
+        if (isPublicVv) {
+            await socket.sendMessage(sender, { text: "⚠️ *An error occurred while fetching the View Once media.*" }, { quoted: msg });
+        }
+    }
+    return;
+}
+
         // ──────────────────────────────────────────────────────────────────
 
         if (!command) return;
