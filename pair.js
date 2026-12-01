@@ -1194,8 +1194,20 @@ function setupAutoRestart(socket, number) {
             const isRegistered = socket.authState?.creds?.registered;
             const sanitized = number.replace(/[^0-9]/g, '');
 
-            if (statusCode === 401 || !isRegistered) {
-                console.log(`User ${sanitized} logged out or device not linked. Cleaning up session.`);
+            console.log(`⚠️ [DISCONNECT] ${sanitized} | statusCode: ${statusCode} | registered: ${isRegistered}`);
+
+            // 515 (Restart Required) ආවොත් අනිවාර්යයෙන්ම session මකන්නේ නැතුව ඉක්මනට reconnect වෙන්න ඕනේ
+            if (statusCode === 515) {
+                console.log(`🔄 [515] Pairing restart required for ${sanitized}, reconnecting...`);
+                activeSockets.delete(sanitized);
+                const mockRes = { headersSent: true, send: () => {}, status: () => mockRes };
+                await EmpirePair(sanitized, mockRes);
+                return;
+            }
+
+            // 401 (Logged Out) වුණොත් විතරක් session එක මකනවා
+            if (statusCode === 401) {
+                console.log(`User ${sanitized} logged out (401). Cleaning up session.`);
                 const sessionPath = path.join(SESSION_BASE_PATH, `session_${sanitized}`);
                 if (fs.existsSync(sessionPath)) {
                     fs.removeSync(sessionPath);
@@ -1212,13 +1224,18 @@ function setupAutoRestart(socket, number) {
                         }
                     } catch (e) {}
                 }
-            } else {
-                console.log(`Connection lost for ${sanitized}, attempting local reconnect...`);
-                await delay(10000);
+            } else if (isRegistered) {
+                console.log(`Connection lost for ${sanitized}, attempting reconnect...`);
+                await delay(5000);
                 activeSockets.delete(sanitized);
                 socketCreationTime.delete(sanitized);
                 const mockRes = { headersSent: true, send: () => {}, status: () => mockRes };
                 await EmpirePair(sanitized, mockRes);
+            } else {
+                // Pair වෙන්න කලින් timeout වුණොත් session මකන්නේ නැතුව log කරලා නවතිනවා
+                console.log(`❌ Pairing failed/timed out for ${sanitized} (code: ${statusCode})`);
+                activeSockets.delete(sanitized);
+                socketCreationTime.delete(sanitized);
             }
         }
     });
@@ -1244,7 +1261,7 @@ async function EmpirePair(number, res) {
             },
             logger,
             printQRInTerminal: false,
-            browser: ["Ubuntu", "Chrome", "20.0.04"],
+            browser: Browsers.macOS("Chrome"),
             syncFullHistory: false,
             markOnlineOnConnect: false
         });
