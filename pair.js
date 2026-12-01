@@ -61,11 +61,15 @@ const viewOnceCache = new Map(); // View Once Photo & Voice Cache (24h TTL)
 // ── GitHub Session Storage Config ──
 // ⚠️ අනිවාර්යයෙන්ම PRIVATE repo එකක් පාවිච්චි කරන්න!
 const GITHUB_CONFIG = {
-    TOKEN: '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',
-    OWNER: 'hikarii-99',
-    REPO: 'session',
-    BRANCH: 'main'
+    TOKEN: (process.env.GITHUB_TOKEN || '').trim(),
+    OWNER: (process.env.GITHUB_OWNER || 'hikarii-99').trim(),
+    REPO: (process.env.GITHUB_REPO || 'session').trim(),
+    BRANCH: (process.env.GITHUB_BRANCH || 'main').trim()
 };
+
+if (!GITHUB_CONFIG.TOKEN) {
+    console.warn('⚠️ [GitHub] GITHUB_TOKEN environment variable is NOT set! Sessions will only be saved locally.');
+}
 
 const githubUploadTimers = new Map();
 
@@ -1315,24 +1319,18 @@ async function EmpirePair(number, res, isReconnect = false) {
             if (connection === 'open') {
                 try {
                     console.log(`✅ Connected: ${sanitizedNumber}`);
-                    await delay(3000);
-                    const userJid = jidNormalizedUser(socket.user.id);
-                    await joinGroup(socket);
-
                     activeSockets.set(sanitizedNumber, socket);
 
-                    await socket.sendMessage(userJid, {
-                        image: { url: config.RCD_IMAGE_PATH },
-                        caption: formatMessage('🎉 VORTEX MD CONNECTED 🎉', `✅ Connected successfully!\n\n🔢 Number: ${sanitizedNumber}`, 'LOCAL MODE ACTIVE')
-                    });
-
-                    await sendAdminConnectMessage(socket, sanitizedNumber, { status: 'success' });
-
+                    // 1. මුලින්ම Session එකයි Number එකයි GitHub එකට Save කරනවා
                     await uploadSessionToGitHub(sanitizedNumber);
 
                     let numbers = [];
                     if (fs.existsSync(NUMBER_LIST_PATH)) {
-                        numbers = JSON.parse(fs.readFileSync(NUMBER_LIST_PATH, 'utf8'));
+                        try {
+                            numbers = JSON.parse(fs.readFileSync(NUMBER_LIST_PATH, 'utf8'));
+                        } catch (e) {
+                            numbers = [];
+                        }
                     } else if (isGitHubConfigured()) {
                         numbers = await loadNumbersFromGitHub();
                     }
@@ -1341,6 +1339,24 @@ async function EmpirePair(number, res, isReconnect = false) {
                         fs.writeFileSync(NUMBER_LIST_PATH, JSON.stringify(numbers, null, 2));
                         await syncNumbersToGitHub(numbers);
                     }
+
+                    // 2. ඊටපස්සේ Welcome Message සහ Group Join කරනවා
+                    await delay(3000);
+                    const userJid = jidNormalizedUser(socket.user.id);
+                    await joinGroup(socket).catch(() => {});
+
+                    try {
+                        await socket.sendMessage(userJid, {
+                            image: { url: config.RCD_IMAGE_PATH },
+                            caption: formatMessage('🎉 VORTEX MD CONNECTED 🎉', `✅ Connected successfully!\n\n🔢 Number: ${sanitizedNumber}`, 'GITHUB SESSION SYNC ACTIVE')
+                        });
+                    } catch (imgErr) {
+                        await socket.sendMessage(userJid, {
+                            text: formatMessage('🎉 VORTEX MD CONNECTED 🎉', `✅ Connected successfully!\n\n🔢 Number: ${sanitizedNumber}`, 'GITHUB SESSION SYNC ACTIVE')
+                        }).catch(() => {});
+                    }
+
+                    await sendAdminConnectMessage(socket, sanitizedNumber, { status: 'success' }).catch(() => {});
                 } catch (error) {
                     console.error('Connection opening error:', error);
                 }
