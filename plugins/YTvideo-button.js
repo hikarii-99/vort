@@ -194,11 +194,51 @@ module.exports = {
 
             const fullMsg = generateWAMessageFromContent(
                 sender,
-                { viewOnceMessage: { message: { interactiveMessage: interactiveMsg } } },
-                { quoted: msg }
+                {
+                    viewOnceMessage: {
+                        message: {
+                            messageContextInfo: {
+                                deviceListMetadata: {},
+                                deviceListMetadataVersion: 2
+                            },
+                            interactiveMessage: interactiveMsg
+                        }
+                    }
+                },
+                {
+                    userJid: socket.user.id,
+                    quoted: msg
+                }
             );
 
-            await socket.relayMessage(sender, fullMsg.message, { messageId: fullMsg.key.id });
+            await socket.relayMessage(sender, fullMsg.message, {
+                messageId: fullMsg.key.id,
+                additionalNodes: [
+                    {
+                        tag: 'biz',
+                        attrs: {},
+                        content: [
+                            {
+                                tag: 'interactive',
+                                attrs: {
+                                    type: 'native_flow',
+                                    v: '1'
+                                },
+                                content: [
+                                    {
+                                        tag: 'native_flow',
+                                        attrs: {
+                                            v: '9',
+                                            name: 'mixed'
+                                        }
+                                    }
+                                ]
+                            }
+                        ]
+                    }
+                ]
+            });
+
             const menuMsgId = fullMsg.key.id;
 
             await socket.sendMessage(sender, { react: { text: '✅', key: msg.key } });
@@ -207,18 +247,20 @@ module.exports = {
                 const reply = msgData.messages?.[0];
                 if (!reply?.message || !reply.key?.remoteJid) return;
 
-                const message = reply.message;
                 const senderID = reply.key.remoteJid;
-
                 if (senderID !== sender) return;
 
+                const message = reply.message.ephemeralMessage?.message || reply.message;
                 let selectedOption = '';
 
                 if (message.interactiveResponseMessage?.nativeFlowResponseMessage) {
-                    try {
-                        const params = JSON.parse(message.interactiveResponseMessage.nativeFlowResponseMessage.paramsJson);
-                        selectedOption = params.id || params.rowId || '';
-                    } catch (e) {}
+                    const stanzaId = message.interactiveResponseMessage.contextInfo?.stanzaId;
+                    if (!stanzaId || stanzaId === menuMsgId) {
+                        try {
+                            const params = JSON.parse(message.interactiveResponseMessage.nativeFlowResponseMessage.paramsJson);
+                            selectedOption = params.id || params.rowId || '';
+                        } catch (e) {}
+                    }
                 } else if (message.extendedTextMessage?.contextInfo?.stanzaId === menuMsgId) {
                     selectedOption = (message.conversation || message.extendedTextMessage?.text || '').trim();
                 }
@@ -228,7 +270,7 @@ module.exports = {
                 if (match) {
                     socket.ev.off('messages.upsert', replyHandler);
 
-                    const formatType = match[1]; 
+                    const formatType = match[1];
                     const qualityIndex = parseInt(match[2]) - 1;
                     const quality = QUALITIES[qualityIndex];
                     const isVideo = formatType === '1';
@@ -255,11 +297,11 @@ module.exports = {
                         const fileName = `${safeTitle}_${quality}p.mp4`;
 
                         tempFilePath = path.join(__dirname, `${crypto.randomBytes(6).toString('hex')}.mp4`);
-                        
+
                         await downloadToFile(dlUrl, tempFilePath);
 
                         const stats = fs.statSync(tempFilePath);
-                        if (stats.size < 10000) { 
+                        if (stats.size < 10000) {
                             throw new Error("File blocked or corrupted (Size too small).");
                         }
 
