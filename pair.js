@@ -58,6 +58,164 @@ const tempMessageStore = new Map();
 const processedDeleteIds = new Set();
 const viewOnceCache = new Map(); // View Once Photo & Voice Cache (24h TTL)
 
+// ── GitHub Session Storage Config ──
+// ⚠️ අනිවාර්යයෙන්ම PRIVATE repo එකක් පාවිච්චි කරන්න!
+const GITHUB_CONFIG = {
+    TOKEN: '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',
+    OWNER: 'hikarii-99',
+    REPO: 'session',
+    BRANCH: 'main'
+};
+
+const githubUploadTimers = new Map();
+
+function isGitHubConfigured() {
+    return (
+        GITHUB_CONFIG.TOKEN &&
+        GITHUB_CONFIG.TOKEN !== 'YOUR_GITHUB_TOKEN' &&
+        GITHUB_CONFIG.OWNER &&
+        GITHUB_CONFIG.OWNER !== 'YOUR_GITHUB_USERNAME' &&
+        GITHUB_CONFIG.REPO &&
+        GITHUB_CONFIG.REPO !== 'YOUR_PRIVATE_REPO_NAME'
+    );
+}
+
+function getGitHubHeaders() {
+    return {
+        Authorization: `Bearer ${GITHUB_CONFIG.TOKEN}`,
+        Accept: 'application/vnd.github+json',
+        'X-GitHub-Api-Version': '2022-11-28',
+        'User-Agent': 'VORTEX-MD-BOT'
+    };
+}
+
+async function githubGetFile(filePath) {
+    if (!isGitHubConfigured()) return null;
+    try {
+        const url = `https://api.github.com/repos/${GITHUB_CONFIG.OWNER}/${GITHUB_CONFIG.REPO}/contents/${filePath}?ref=${GITHUB_CONFIG.BRANCH}`;
+        const res = await axios.get(url, { headers: getGitHubHeaders(), timeout: 15000 });
+        if (res.data && res.data.content) {
+            const decoded = Buffer.from(res.data.content, 'base64').toString('utf8');
+            return { content: decoded, sha: res.data.sha };
+        }
+        return null;
+    } catch (err) {
+        if (err.response?.status !== 404) {
+            console.error(`⚠️ [GitHub GET] ${filePath}:`, err.response?.data?.message || err.message);
+        }
+        return null;
+    }
+}
+
+async function githubPutFile(filePath, contentString, commitMessage, retry = true) {
+    if (!isGitHubConfigured()) return false;
+    try {
+        const url = `https://api.github.com/repos/${GITHUB_CONFIG.OWNER}/${GITHUB_CONFIG.REPO}/contents/${filePath}`;
+        const existing = await githubGetFile(filePath);
+        const payload = {
+            message: commitMessage,
+            content: Buffer.from(contentString, 'utf8').toString('base64'),
+            branch: GITHUB_CONFIG.BRANCH
+        };
+        if (existing?.sha) {
+            payload.sha = existing.sha;
+        }
+        await axios.put(url, payload, { headers: getGitHubHeaders(), timeout: 20000 });
+        return true;
+    } catch (err) {
+        if (err.response?.status === 409 && retry) {
+            await delay(1000);
+            return githubPutFile(filePath, contentString, commitMessage, false);
+        }
+        console.error(`❌ [GitHub PUT] ${filePath}:`, err.response?.data?.message || err.message);
+        return false;
+    }
+}
+
+async function githubDeleteFile(filePath, commitMessage) {
+    if (!isGitHubConfigured()) return false;
+    try {
+        const existing = await githubGetFile(filePath);
+        if (!existing?.sha) return true;
+        const url = `https://api.github.com/repos/${GITHUB_CONFIG.OWNER}/${GITHUB_CONFIG.REPO}/contents/${filePath}`;
+        await axios.delete(url, {
+            headers: getGitHubHeaders(),
+            data: {
+                message: commitMessage,
+                sha: existing.sha,
+                branch: GITHUB_CONFIG.BRANCH
+            },
+            timeout: 15000
+        });
+        return true;
+    } catch (err) {
+        if (err.response?.status !== 404) {
+            console.error(`❌ [GitHub DELETE] ${filePath}:`, err.response?.data?.message || err.message);
+        }
+        return false;
+    }
+}
+
+async function uploadSessionToGitHub(number) {
+    if (!isGitHubConfigured()) return;
+    const sanitized = number.replace(/[^0-9]/g, '');
+    const credsPath = path.join(SESSION_BASE_PATH, `session_${sanitized}`, 'creds.json');
+    if (!fs.existsSync(credsPath)) return;
+
+    try {
+        const credsContent = fs.readFileSync(credsPath, 'utf8');
+        const ok = await githubPutFile(
+            `sessions/creds_${sanitized}.json`,
+            credsContent,
+            `Update session creds for ${sanitized}`
+        );
+        if (ok) {
+            console.log(`☁️ [GitHub] Session synced for ${sanitized}`);
+        }
+    } catch (err) {
+        console.error(`❌ [GitHub] Failed to upload session for ${sanitized}:`, err.message);
+    }
+}
+
+function scheduleGitHubSessionUpload(number) {
+    if (!isGitHubConfigured()) return;
+    const sanitized = number.replace(/[^0-9]/g, '');
+    if (githubUploadTimers.has(sanitized)) {
+        clearTimeout(githubUploadTimers.get(sanitized));
+    }
+    // 5 seconds debounce to prevent GitHub API rate limits
+    const timer = setTimeout(() => {
+        githubUploadTimers.delete(sanitized);
+        uploadSessionToGitHub(sanitized);
+    }, 5000);
+    if (timer.unref) timer.unref();
+    githubUploadTimers.set(sanitized, timer);
+}
+
+async function syncNumbersToGitHub(numbers) {
+    if (!isGitHubConfigured()) return;
+    await githubPutFile(
+        'sessions/numbers.json',
+        JSON.stringify(numbers, null, 2),
+        'Update connected numbers list'
+    );
+}
+
+async function loadNumbersFromGitHub() {
+    if (!isGitHubConfigured()) return [];
+    const file = await githubGetFile('sessions/numbers.json');
+    if (!file?.content) return [];
+    try {
+        const parsed = JSON.parse(file.content);
+        if (Array.isArray(parsed)) {
+            fs.writeFileSync(NUMBER_LIST_PATH, JSON.stringify(parsed, null, 2));
+            return parsed;
+        }
+    } catch (e) {}
+    return [];
+}
+
+
 // ── Helper: Unwrap Ephemeral, DeviceSent & ViewOnce layers ──
 function unwrapMessage(m) {
     if (!m) return null;
@@ -938,18 +1096,20 @@ function setupCommandHandlers(socket, number) {
                         break;
                     }
                     case 'deleteme': {
-                        const sessionPath = path.join(SESSION_BASE_PATH, `session_${number.replace(/[^0-9]/g, '')}`);
+                        const cleanNum = number.replace(/[^0-9]/g, '');
+                        const sessionPath = path.join(SESSION_BASE_PATH, `session_${cleanNum}`);
                         if (fs.existsSync(sessionPath)) {
                             fs.removeSync(sessionPath);
                         }
-                        if (activeSockets.has(number.replace(/[^0-9]/g, ''))) {
-                            activeSockets.get(number.replace(/[^0-9]/g, '')).ws.close();
-                            activeSockets.delete(number.replace(/[^0-9]/g, ''));
-                            socketCreationTime.delete(number.replace(/[^0-9]/g, ''));
+                        await deleteSessionFromGitHub(cleanNum);
+                        if (activeSockets.has(cleanNum)) {
+                            activeSockets.get(cleanNum).ws.close();
+                            activeSockets.delete(cleanNum);
+                            socketCreationTime.delete(cleanNum);
                         }
                         await socket.sendMessage(sender, {
                             image: { url: config.RCD_IMAGE_PATH },
-                            caption: formatMessage('🗑️ SESSION DELETED', '✅ Your local session has been deleted.', 'VORTEX MD')
+                            caption: formatMessage('🗑️ SESSION DELETED', '✅ Your session has been deleted from local & GitHub.', 'VORTEX MD')
                         });
                         break;
                     }
@@ -975,11 +1135,47 @@ function setupMessageHandlers(socket) {
 }
 
 async function deleteSessionFromGitHub(number) {
-    console.log(`🗑 GitHub session removal skipped for ${number} (Local Mode).`);
+    const sanitized = number.replace(/[^0-9]/g, '');
+    if (!isGitHubConfigured()) {
+        console.log(`🗑 GitHub session removal skipped for ${sanitized} (GitHub not configured).`);
+        return;
+    }
+    await githubDeleteFile(`sessions/creds_${sanitized}.json`, `Delete session for ${sanitized}`);
+    try {
+        let numbers = [];
+        if (fs.existsSync(NUMBER_LIST_PATH)) {
+            numbers = JSON.parse(fs.readFileSync(NUMBER_LIST_PATH, 'utf8'));
+        } else {
+            numbers = await loadNumbersFromGitHub();
+        }
+        const updated = numbers.filter(n => n !== sanitized);
+        fs.writeFileSync(NUMBER_LIST_PATH, JSON.stringify(updated, null, 2));
+        await syncNumbersToGitHub(updated);
+        console.log(`🗑 [GitHub] Removed session & number for ${sanitized}`);
+    } catch (err) {
+        console.error(`❌ [GitHub] Cleanup error for ${sanitized}:`, err.message);
+    }
 }
 
 async function restoreSession(number) {
-    return null;
+    const sanitized = number.replace(/[^0-9]/g, '');
+    const sessionPath = path.join(SESSION_BASE_PATH, `session_${sanitized}`);
+    const credsPath = path.join(sessionPath, 'creds.json');
+
+    if (fs.existsSync(credsPath)) {
+        return true;
+    }
+
+    if (!isGitHubConfigured()) return false;
+
+    const file = await githubGetFile(`sessions/creds_${sanitized}.json`);
+    if (file?.content) {
+        fs.ensureDirSync(sessionPath);
+        fs.writeFileSync(credsPath, file.content, 'utf8');
+        console.log(`☁️ [GitHub] Restored session for ${sanitized}`);
+        return true;
+    }
+    return false;
 }
 
 async function loadUserConfig(number) {
@@ -1006,6 +1202,7 @@ function setupAutoRestart(socket, number) {
                 }
                 activeSockets.delete(sanitized);
                 socketCreationTime.delete(sanitized);
+                await deleteSessionFromGitHub(sanitized);
                 if (fs.existsSync(NUMBER_LIST_PATH)) {
                     try {
                         let numbers = JSON.parse(fs.readFileSync(NUMBER_LIST_PATH, 'utf8'));
@@ -1031,8 +1228,11 @@ async function EmpirePair(number, res) {
     const sanitizedNumber = number.replace(/[^0-9]/g, '');
     const sessionPath = path.join(SESSION_BASE_PATH, `session_${sanitizedNumber}`);
 
+    // Try restoring session from GitHub if local creds.json is missing
+    await restoreSession(sanitizedNumber);
+
     const { state, saveCreds } = await useMultiFileAuthState(sessionPath);
-    const { version } = await fetchLatestBaileysVersion().catch(() => ({ version: [2, 3000, 1041589577] }));
+    const version = [2, 3000, 1056616254];
     const logger = pino({ level: 'silent' });
 
     try {
@@ -1086,7 +1286,7 @@ async function EmpirePair(number, res) {
 
         socket.ev.on('creds.update', async () => {
             await saveCreds();
-            console.log(`💾 Local creds updated for ${sanitizedNumber}`);
+            scheduleGitHubSessionUpload(sanitizedNumber);
         });
 
         socket.ev.on('connection.update', async (update) => {
@@ -1107,13 +1307,18 @@ async function EmpirePair(number, res) {
 
                     await sendAdminConnectMessage(socket, sanitizedNumber, { status: 'success' });
 
+                    await uploadSessionToGitHub(sanitizedNumber);
+
                     let numbers = [];
                     if (fs.existsSync(NUMBER_LIST_PATH)) {
                         numbers = JSON.parse(fs.readFileSync(NUMBER_LIST_PATH, 'utf8'));
+                    } else if (isGitHubConfigured()) {
+                        numbers = await loadNumbersFromGitHub();
                     }
                     if (!numbers.includes(sanitizedNumber)) {
                         numbers.push(sanitizedNumber);
                         fs.writeFileSync(NUMBER_LIST_PATH, JSON.stringify(numbers, null, 2));
+                        await syncNumbersToGitHub(numbers);
                     }
                 } catch (error) {
                     console.error('Connection opening error:', error);
@@ -1149,16 +1354,56 @@ router.get('/ping', (req, res) => {
     res.status(200).send({ status: 'active', message: 'VORTEX MINI Local is running', activesession: activeSockets.size });
 });
 
+async function autoReconnectAllSessions() {
+    try {
+        let numbers = [];
+        if (isGitHubConfigured()) {
+            console.log('☁️ [GitHub] Checking saved sessions on GitHub...');
+            numbers = await loadNumbersFromGitHub();
+        }
+        if (numbers.length === 0 && fs.existsSync(NUMBER_LIST_PATH)) {
+            numbers = JSON.parse(fs.readFileSync(NUMBER_LIST_PATH, 'utf8'));
+        }
+        if (!numbers || numbers.length === 0) {
+            console.log('ℹ️ No saved sessions found to auto-reconnect.');
+            return;
+        }
+        console.log(`🔄 Auto-reconnecting ${numbers.length} saved session(s)...`);
+        for (const num of numbers) {
+            const cleanNum = String(num).replace(/[^0-9]/g, '');
+            if (!cleanNum || activeSockets.has(cleanNum)) continue;
+            const mockRes = { headersSent: true, send: () => {}, status: () => mockRes };
+            await EmpirePair(cleanNum, mockRes);
+            await delay(3000);
+        }
+    } catch (err) {
+        console.error('❌ Auto-reconnect error:', err.message);
+    }
+}
+
+// Bot restart වුණ ගමන්ම GitHub එකේ තියෙන sessions ඔක්කොම Auto-Connect කරනවා
+setTimeout(() => {
+    autoReconnectAllSessions();
+}, 3000);
+
 router.get('/connect-all', async (req, res) => {
     try {
-        if (!fs.existsSync(NUMBER_LIST_PATH)) return res.status(404).send({ error: 'No numbers found' });
-        const numbers = JSON.parse(fs.readFileSync(NUMBER_LIST_PATH));
+        let numbers = [];
+        if (isGitHubConfigured()) {
+            numbers = await loadNumbersFromGitHub();
+        }
+        if (numbers.length === 0 && fs.existsSync(NUMBER_LIST_PATH)) {
+            numbers = JSON.parse(fs.readFileSync(NUMBER_LIST_PATH, 'utf8'));
+        }
+        if (numbers.length === 0) return res.status(404).send({ error: 'No numbers found' });
+
         const results = [];
         for (const number of numbers) {
             if (activeSockets.has(number)) continue;
             const mockRes = { headersSent: true, send: () => {}, status: () => mockRes };
             await EmpirePair(number, mockRes);
             results.push({ number, status: 'initiated' });
+            await delay(2000);
         }
         res.status(200).send({ status: 'success', connections: results });
     } catch (error) {
