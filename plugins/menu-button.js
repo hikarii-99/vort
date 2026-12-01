@@ -36,7 +36,7 @@ const plugin = {
                 { upload: socket.waUploadToServer }
             );
 
-            // Title එක ඉවත් කළ Interactive Message Structure එක
+            // Interactive Message Structure
             const interactiveMsg = proto.Message.InteractiveMessage.create({
                 body: proto.Message.InteractiveMessage.Body.create({ text: menuCaption }),
                 footer: proto.Message.InteractiveMessage.Footer.create({ text: "© POWERED BY VORTEX BOT TEAM" }),
@@ -49,7 +49,7 @@ const plugin = {
                         {
                             name: "single_select",
                             buttonParamsJson: JSON.stringify({
-                                title: " Choose a Bot Command",
+                                title: "Choose a Bot Command",
                                 sections: [
                                     {
                                         title: "SELECT A MENU CATEGORY",
@@ -76,20 +76,54 @@ const plugin = {
                 }
             });
 
-            // Message එක Generate කර යැවීම
+            // Official Baileys වලට හරියන විදිහට Generate කිරීම
             const fullMsg = generateWAMessageFromContent(
                 sender,
                 {
                     viewOnceMessage: {
                         message: {
+                            messageContextInfo: {
+                                deviceListMetadata: {},
+                                deviceListMetadataVersion: 2
+                            },
                             interactiveMessage: interactiveMsg
                         }
                     }
                 },
-                { quoted: msg }
+                {
+                    userJid: socket.user.id,
+                    quoted: msg
+                }
             );
 
-            await socket.relayMessage(sender, fullMsg.message, { messageId: fullMsg.key.id });
+            // Official Baileys වල Button පේන්න additionalNodes (biz node) අනිවාර්යයි
+            await socket.relayMessage(sender, fullMsg.message, {
+                messageId: fullMsg.key.id,
+                additionalNodes: [
+                    {
+                        tag: 'biz',
+                        attrs: {},
+                        content: [
+                            {
+                                tag: 'interactive',
+                                attrs: {
+                                    type: 'native_flow',
+                                    v: '1'
+                                },
+                                content: [
+                                    {
+                                        tag: 'native_flow',
+                                        attrs: {
+                                            v: '9',
+                                            name: 'mixed'
+                                        }
+                                    }
+                                ]
+                            }
+                        ]
+                    }
+                ]
+            });
 
             const messageID = fullMsg.key.id;
 
@@ -284,37 +318,42 @@ const plugin = {
 
             await socket.sendMessage(sender, { react: { text: '✅', key: msg.key } });
 
-            // Event handler එකක් සාදා duplicate යෑම වැළැක්වීමට එකවරක් ක්‍රියාත්මක වූ පසු ඉවත් කිරීම
+            // Event handler (Duplicate යෑම වැළැක්වීමට)
             const handler = async (msgData) => {
                 const receivedMsg = msgData.messages?.[0];
                 if (!receivedMsg?.message || !receivedMsg.key?.remoteJid) return;
 
-                const message = receivedMsg.message;
                 const senderID = receivedMsg.key.remoteJid;
+                if (senderID !== sender) return;
+
+                // Ephemeral wrapper තියෙනවා නම් unwrap කරනවා
+                const message = receivedMsg.message.ephemeralMessage?.message || receivedMsg.message;
                 let selectedOption = '';
 
                 // List Button Response
                 if (message.interactiveResponseMessage?.nativeFlowResponseMessage) {
-                    try {
-                        const params = JSON.parse(message.interactiveResponseMessage.nativeFlowResponseMessage.paramsJson);
-                        selectedOption = params.id || params.rowId || '';
-                    } catch (e) {}
-                } 
+                    const stanzaId = message.interactiveResponseMessage.contextInfo?.stanzaId;
+                    if (!stanzaId || stanzaId === messageID) {
+                        try {
+                            const params = JSON.parse(message.interactiveResponseMessage.nativeFlowResponseMessage.paramsJson);
+                            selectedOption = params.id || params.rowId || '';
+                        } catch (e) {}
+                    }
+                }
                 // Context reply (manual number text)
                 else if (message.extendedTextMessage?.contextInfo?.stanzaId === messageID) {
                     selectedOption = message.conversation || message.extendedTextMessage?.text || '';
                 }
 
-                const cleanText = selectedOption ? selectedOption.trim().replace(/^0+/, '') : '';
+                const cleanText = selectedOption ? String(selectedOption).trim().replace(/^0+/, '') : '';
 
                 if (cleanText && menuData[cleanText]) {
-                    // Duplicate messages වැළැක්වීම සඳහා අදාළ Listener එක වහාම අක්‍රිය කිරීම
                     socket.ev.off("messages.upsert", handler);
 
                     await socket.sendMessage(senderID, { react: { text: '⏳', key: receivedMsg.key } });
 
                     const selectedMenu = menuData[cleanText];
-                    
+
                     await socket.sendMessage(
                         senderID,
                         {
@@ -327,7 +366,7 @@ const plugin = {
 
                     await socket.sendMessage(senderID, { react: { text: '✅', key: receivedMsg.key } });
                 }
-            }; 
+            };
 
             socket.ev.on("messages.upsert", handler);
 
@@ -338,8 +377,8 @@ const plugin = {
 
         } catch (error) {
             console.error('Menu Error:', error);
-            await socket.sendMessage(sender, { 
-                text: `❌ Error in Menu System: ${error.message}` 
+            await socket.sendMessage(sender, {
+                text: `❌ Error in Menu System: ${error.message}`
             }, { quoted: msg });
         }
     }
