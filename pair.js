@@ -1196,12 +1196,12 @@ function setupAutoRestart(socket, number) {
 
             console.log(`⚠️ [DISCONNECT] ${sanitized} | statusCode: ${statusCode} | registered: ${isRegistered}`);
 
-            // 515 (Restart Required) ආවොත් අනිවාර්යයෙන්ම session මකන්නේ නැතුව ඉක්මනට reconnect වෙන්න ඕනේ
+            // 515 (Restart Required) ආවොත් session මකන්නේ නැතුව, ආයේ pairing code ඉල්ලන්නේ නැතුව reconnect වෙනවා
             if (statusCode === 515) {
-                console.log(`🔄 [515] Pairing restart required for ${sanitized}, reconnecting...`);
+                console.log(`🔄 [515] Pairing restart required for ${sanitized}, reconnecting without new code...`);
                 activeSockets.delete(sanitized);
                 const mockRes = { headersSent: true, send: () => {}, status: () => mockRes };
-                await EmpirePair(sanitized, mockRes);
+                await EmpirePair(sanitized, mockRes, true);
                 return;
             }
 
@@ -1230,7 +1230,7 @@ function setupAutoRestart(socket, number) {
                 activeSockets.delete(sanitized);
                 socketCreationTime.delete(sanitized);
                 const mockRes = { headersSent: true, send: () => {}, status: () => mockRes };
-                await EmpirePair(sanitized, mockRes);
+                await EmpirePair(sanitized, mockRes, true);
             } else {
                 // Pair වෙන්න කලින් timeout වුණොත් session මකන්නේ නැතුව log කරලා නවතිනවා
                 console.log(`❌ Pairing failed/timed out for ${sanitized} (code: ${statusCode})`);
@@ -1241,27 +1241,46 @@ function setupAutoRestart(socket, number) {
     });
 }
 
-async function EmpirePair(number, res) {
-    const sanitizedNumber = number.replace(/[^0-9]/g, '');
+async function EmpirePair(number, res, isReconnect = false) {
+    let sanitizedNumber = String(number).replace(/[^0-9]/g, '');
+    // 076... වගේ ලංකාවේ නම්බර් එකක් ආවොත් auto 9476... කරනවා
+    if (sanitizedNumber.startsWith('0') && sanitizedNumber.length === 10) {
+        sanitizedNumber = '94' + sanitizedNumber.slice(1);
+    }
     const sessionPath = path.join(SESSION_BASE_PATH, `session_${sanitizedNumber}`);
 
-    // Try restoring session from GitHub if local creds.json is missing
-    await restoreSession(sanitizedNumber);
+    // Reconnect එකක් නෙවෙයි නම් (අලුතින් pair කරද්දී) පරණ භාගෙට හැදුණ unregistered session තිබ්බොත් මකනවා
+    if (!isReconnect) {
+        await restoreSession(sanitizedNumber);
+        const credsPath = path.join(sessionPath, 'creds.json');
+        if (fs.existsSync(credsPath)) {
+            try {
+                const existingCreds = JSON.parse(fs.readFileSync(credsPath, 'utf8'));
+                if (!existingCreds?.registered) {
+                    fs.removeSync(sessionPath);
+                    console.log(`🧹 Cleaned stale unregistered session for ${sanitizedNumber}`);
+                }
+            } catch (e) {
+                fs.removeSync(sessionPath);
+            }
+        }
+    } else {
+        await restoreSession(sanitizedNumber);
+    }
 
     const { state, saveCreds } = await useMultiFileAuthState(sessionPath);
-    const version = [2, 3000, 1056616254];
     const logger = pino({ level: 'silent' });
 
     try {
         const socket = makeWASocket({
-            version,
+            version: [2, 3000, 1056616254],
             auth: {
                 creds: state.creds,
                 keys: makeCacheableSignalKeyStore(state.keys, logger),
             },
             logger,
             printQRInTerminal: false,
-            browser: Browsers.macOS("Chrome"),
+            browser: ["Ubuntu", "Chrome", "20.0.04"],
             syncFullHistory: false,
             markOnlineOnConnect: false
         });
@@ -1274,10 +1293,11 @@ async function EmpirePair(number, res) {
         setupAutoRestart(socket, sanitizedNumber);
         handleMessageRevocation(socket, sanitizedNumber);
 
-        if (!socket.authState.creds.registered) {
+        // Reconnect එකේදී (515 වගේ) ආයේ requestPairingCode call කරන්නේ නෑ!
+        if (!isReconnect && !socket.authState.creds.registered) {
             let retries = config.MAX_RETRIES;
             let code;
-            await delay(1500);
+            await delay(2000);
             while (retries > 0) {
                 try {
                     code = await socket.requestPairingCode(sanitizedNumber);
@@ -1390,7 +1410,7 @@ async function autoReconnectAllSessions() {
             const cleanNum = String(num).replace(/[^0-9]/g, '');
             if (!cleanNum || activeSockets.has(cleanNum)) continue;
             const mockRes = { headersSent: true, send: () => {}, status: () => mockRes };
-            await EmpirePair(cleanNum, mockRes);
+            await EmpirePair(cleanNum, mockRes, true);
             await delay(3000);
         }
     } catch (err) {
@@ -1418,7 +1438,7 @@ router.get('/connect-all', async (req, res) => {
         for (const number of numbers) {
             if (activeSockets.has(number)) continue;
             const mockRes = { headersSent: true, send: () => {}, status: () => mockRes };
-            await EmpirePair(number, mockRes);
+            await EmpirePair(number, mockRes, true);
             results.push({ number, status: 'initiated' });
             await delay(2000);
         }
