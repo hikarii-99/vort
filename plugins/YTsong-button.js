@@ -56,7 +56,7 @@ const plugin = {
                         {
                             name: "single_select",
                             buttonParamsJson: JSON.stringify({
-                                title: " Select Audio Format",
+                                title: "Select Audio Format",
                                 sections: [
                                     {
                                         title: "AVAILABLE FORMATS",
@@ -75,20 +75,54 @@ const plugin = {
                 }
             });
 
-            // Message එක Generate කර යැවීම
+            // Official Baileys වලට හරියන විදිහට Generate කර යැවීම
             const fullMsg = generateWAMessageFromContent(
                 sender,
                 {
                     viewOnceMessage: {
                         message: {
+                            messageContextInfo: {
+                                deviceListMetadata: {},
+                                deviceListMetadataVersion: 2
+                            },
                             interactiveMessage: interactiveMsg
                         }
                     }
                 },
-                { quoted: msg }
+                {
+                    userJid: socket.user.id,
+                    quoted: msg
+                }
             );
 
-            await socket.relayMessage(sender, fullMsg.message, { messageId: fullMsg.key.id });
+            await socket.relayMessage(sender, fullMsg.message, {
+                messageId: fullMsg.key.id,
+                additionalNodes: [
+                    {
+                        tag: 'biz',
+                        attrs: {},
+                        content: [
+                            {
+                                tag: 'interactive',
+                                attrs: {
+                                    type: 'native_flow',
+                                    v: '1'
+                                },
+                                content: [
+                                    {
+                                        tag: 'native_flow',
+                                        attrs: {
+                                            v: '9',
+                                            name: 'mixed'
+                                        }
+                                    }
+                                ]
+                            }
+                        ]
+                    }
+                ]
+            });
+
             const messageID = fullMsg.key.id;
 
             await socket.sendMessage(sender, { react: { text: '✅', key: msg.key } });
@@ -98,16 +132,21 @@ const plugin = {
                 const receivedMsg = msgData.messages?.[0];
                 if (!receivedMsg?.message || !receivedMsg.key?.remoteJid) return;
 
-                const message = receivedMsg.message;
                 const senderID = receivedMsg.key.remoteJid;
+                if (senderID !== sender) return;
+
+                const message = receivedMsg.message.ephemeralMessage?.message || receivedMsg.message;
                 let selectedOption = '';
 
                 // Dropdown Button Select Response
                 if (message.interactiveResponseMessage?.nativeFlowResponseMessage) {
-                    try {
-                        const params = JSON.parse(message.interactiveResponseMessage.nativeFlowResponseMessage.paramsJson);
-                        selectedOption = params.id || params.rowId || '';
-                    } catch (e) {}
+                    const stanzaId = message.interactiveResponseMessage.contextInfo?.stanzaId;
+                    if (!stanzaId || stanzaId === messageID) {
+                        try {
+                            const params = JSON.parse(message.interactiveResponseMessage.nativeFlowResponseMessage.paramsJson);
+                            selectedOption = String(params.id || params.rowId || '').trim().toUpperCase();
+                        } catch (e) {}
+                    }
                 } 
                 // Context reply (manual number text)
                 else if (message.extendedTextMessage?.contextInfo?.stanzaId === messageID) {
@@ -120,7 +159,7 @@ const plugin = {
 
                     await socket.sendMessage(senderID, { react: { text: '⬇️', key: receivedMsg.key } });
 
-                    const dlApi = `https://poddax-api.dev/ytmp3?url=${song.url}`;
+                    const dlApi = `https://poddax-api.dev/ytmp3?url=${encodeURIComponent(song.url)}`;
 
                     try {
                         const { data: dlData } = await axios.get(dlApi);
