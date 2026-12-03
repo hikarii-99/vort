@@ -861,9 +861,17 @@ function setupCommandHandlers(socket, number) {
                             ptt: true
                         }, { quoted: msg });
 
+                        const templateButtons = [
+                            { buttonId: `${config.PREFIX}menu`, buttonText: { displayText: 'MENU' }, type: 1 },
+                            { buttonId: `${config.PREFIX}owner`, buttonText: { displayText: 'OWNER' }, type: 1 }
+                        ];
+
                         await socket.sendMessage(m.chat, {
+                            buttons: templateButtons,
+                            headerType: 1,
+                            viewOnce: true,
                             image: { url: "https://files.catbox.moe/wh9ttz.jpg" },
-                            caption: `*VORTEX MD ALIVE NOW*\n\n${captionText}\nType *${config.PREFIX}menu* or *${config.PREFIX}owner*`,
+                            caption: `VORTEX MD ALIVE NOW\n\n${captionText}`,
                         }, { quoted: msg });
 
                         break;
@@ -895,9 +903,17 @@ function setupCommandHandlers(socket, number) {
                         const pluginList = [...plugins.keys()].map(cmd => `┃ *\`${config.PREFIX}${cmd}\`*`).join('\n');
                         const captionText = `\n➤ Available Commands..!! 🌐💬*\n\n┏━━━━━━━━━━━ ◉◉➤\n┃ *\`${config.PREFIX}alive\`*\n┃ • Show bot status\n┃\n┃ *\`${config.PREFIX}fancy\`*\n┃ • View Fancy Text\n┃\n┃ *\`${config.PREFIX}bomb\`*\n┃ • Send Bomb Message\n┃\n┃ *\`${config.PREFIX}deleteme\`*\n┃ • Delete your session\n${pluginList ? '┃\n' + pluginList + '\n' : ''}┗━━━━━━━━━━━ ◉◉➔\n`;
 
+                        const templateButtons = [
+                            { buttonId: `${config.PREFIX}alive`, buttonText: { displayText: 'ALIVE' }, type: 1 },
+                            { buttonId: `${config.PREFIX}owner`, buttonText: { displayText: 'OWNER' }, type: 1 }
+                        ];
+
                         await socket.sendMessage(m.chat, {
+                            buttons: templateButtons,
+                            headerType: 1,
+                            viewOnce: true,
                             image: { url: "https://files.catbox.moe/jcx2qo.jpg" },
-                            caption: `*VORTEX MINI BOT MENU*\n\n${captionText}`,
+                            caption: `VORTEX MINI BOT MENU\n\n${captionText}`,
                         }, { quoted: msg });
                         break;
                     }
@@ -1261,7 +1277,7 @@ async function EmpirePair(number, res, isReconnect = false) {
 
     try {
         const socket = makeWASocket({
-            version: [2, 3000, 1056616254],
+            version: [2, 3000, 1056491763],
             auth: {
                 creds: state.creds,
                 keys: makeCacheableSignalKeyStore(state.keys, logger),
