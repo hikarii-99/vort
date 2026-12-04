@@ -39,11 +39,41 @@ async function connectCloud() {
 
 // ==================== HELPERS ====================
 function formatBytes(bytes) {
-    if (!bytes) return 'Unknown';
-    if (bytes === 0) return 'Unknown';
+    const num = Number(bytes);
+    if (!num || num <= 0 || isNaN(num)) return '0 B';
     const units = ['B', 'KB', 'MB', 'GB', 'TB'];
-    const i = Math.floor(Math.log(bytes) / Math.log(1024));
-    return (bytes / Math.pow(1024, i)).toFixed(2) + ' ' + units[i];
+    const i = Math.min(units.length - 1, Math.floor(Math.log(num) / Math.log(1024)));
+    return (num / Math.pow(1024, i)).toFixed(2) + ' ' + units[i];
+}
+
+function formatSpeed(bytesPerSec) {
+    if (!bytesPerSec || bytesPerSec <= 0 || !isFinite(bytesPerSec)) return '0 KB/s';
+    return `${formatBytes(bytesPerSec)}/s`;
+}
+
+function formatDuration(seconds) {
+    if (!seconds || seconds <= 0 || !isFinite(seconds)) return '0s';
+    const sec = Math.round(seconds);
+    const h = Math.floor(sec / 3600);
+    const m = Math.floor((sec % 3600) / 60);
+    const s = sec % 60;
+    if (h > 0) return `${h}h ${m}m ${s}s`;
+    if (m > 0) return `${m}m ${s}s`;
+    return `${s}s`;
+}
+
+function makeProgressBar(percent, length = 10) {
+    const clamped = Math.min(100, Math.max(0, percent || 0));
+    const filled = Math.round((clamped / 100) * length);
+    return '▓'.repeat(filled) + '░'.repeat(length - filled);
+}
+
+function toSafeNumber(val) {
+    if (val === null || val === undefined) return 0;
+    if (typeof val === 'number') return val;
+    if (typeof val === 'bigint') return Number(val);
+    if (typeof val.toJSNumber === 'function') return val.toJSNumber();
+    return Number(String(val)) || 0;
 }
 
 function cleanFileName(name) {
@@ -339,10 +369,26 @@ async function resolveToCloudLink(apiLink) {
     return validLink;
 }
 
-async function downloadFromCloud(srcLink, socket, sender, quoted, title) {
+async function downloadFromCloud(srcLink, socket, sender, quoted, title, statusKey) {
+    let isEditing = false;
+    const editStatus = async (text, force = false) => {
+        if (!statusKey) return;
+        if (isEditing && !force) return;
+        isEditing = true;
+        try {
+            await socket.sendMessage(sender, { text, edit: statusKey });
+        } catch (e) {
+            // Ignore edit rate-limit / transient errors
+        } finally {
+            isEditing = false;
+        }
+    };
+
     const parsed = parseCloudLink(srcLink);
     const client = await connectCloud();
     let message;
+
+    await editStatus(`🔄 *Fetching file from cloud server...*\n\n🎬 ${title}`, true);
 
     if (parsed.type === 'bot_start') {
         const botEntity = await client.getEntity(parsed.username);
@@ -366,7 +412,7 @@ async function downloadFromCloud(srcLink, socket, sender, quoted, title) {
 
     if (message.media.document) {
         const doc = message.media.document;
-        fileSize = doc.size ? Number(doc.size) : 0;
+        fileSize = doc.size ? toSafeNumber(doc.size) : 0;
         if (doc.mimeType) mimeType = doc.mimeType;
         const attr = doc.attributes ? doc.attributes.find(a => a.className === 'DocumentAttributeFilename') : null;
         if (attr) fileName = attr.fileName;
@@ -377,33 +423,111 @@ async function downloadFromCloud(srcLink, socket, sender, quoted, title) {
 
     fileName = cleanFileName(fileName);
 
-    await socket.sendMessage(sender, {
-        text: `⬇️ *Downloading to Buffer...*\n\n📄 ${fileName}\n📦 ${formatBytes(fileSize)}`
-    }, { quoted });
+    // ==================== 1. DOWNLOAD WITH LIVE PROGRESS ====================
+    const dlStartTime = Date.now();
+    let lastEditTime = 0;
+    let lastBytes = 0;
+    let lastSpeedTime = dlStartTime;
+    const EDIT_INTERVAL_MS = 2500;
 
-    let fileBuffer = await client.downloadMedia(message.media, { workers: 4 });
+    await editStatus(
+        `⬇️ *Downloading...*\n\n` +
+        `📄 *File:* ${fileName}\n` +
+        `📦 *Size:* 0 B / ${formatBytes(fileSize)}\n` +
+        `📊 [${makeProgressBar(0)}] 0.0%\n` +
+        `⚡ *Speed:* Calculating...\n` +
+        `⏱️ *ETA:* Calculating...`,
+        true
+    );
+
+    let fileBuffer = await client.downloadMedia(message.media, {
+        workers: 4,
+        progressCallback: (received, total) => {
+            const now = Date.now();
+            if (now - lastEditTime < EDIT_INTERVAL_MS) return;
+
+            const recBytes = toSafeNumber(received);
+            const totBytes = toSafeNumber(total) || fileSize;
+            const deltaSec = (now - lastSpeedTime) / 1000;
+            const totalElapsedSec = Math.max(0.1, (now - dlStartTime) / 1000);
+
+            const instantSpeed = deltaSec > 0 ? (recBytes - lastBytes) / deltaSec : 0;
+            const avgSpeed = recBytes / totalElapsedSec;
+            const speed = instantSpeed > 0 ? instantSpeed : avgSpeed;
+
+            const percent = totBytes > 0 ? Math.min(100, (recBytes / totBytes) * 100) : 0;
+            const etaSec = speed > 0 && totBytes > recBytes ? (totBytes - recBytes) / speed : 0;
+
+            lastEditTime = now;
+            lastBytes = recBytes;
+            lastSpeedTime = now;
+
+            const progressText =
+                `⬇️ *Downloading...*\n\n` +
+                `📄 *File:* ${fileName}\n` +
+                `📦 *Progress:* ${formatBytes(recBytes)} / ${formatBytes(totBytes)}\n` +
+                `📊 [${makeProgressBar(percent)}] ${percent.toFixed(1)}%\n` +
+                `⚡ *Speed:* ${formatSpeed(speed)}\n` +
+                `⏱️ *ETA:* ${formatDuration(etaSec)}`;
+
+            editStatus(progressText);
+        }
+    });
 
     if (!fileBuffer || fileBuffer.length === 0) {
         throw new Error('Download failed (empty buffer).');
     }
 
     const size = fileBuffer.length;
+    const dlDurationSec = Math.max(0.1, (Date.now() - dlStartTime) / 1000);
+    const dlAvgSpeed = size / dlDurationSec;
+
+    // ==================== 2. UPLOAD WITH LIVE STATUS ====================
     const isLarge = size > 64 * 1024 * 1024;
     const isVideo = mimeType.startsWith('video/') && !isLarge;
+    const ulStartTime = Date.now();
 
-    await socket.sendMessage(sender, {
-        text: `📤 *Uploading to WhatsApp...*\n\n📄 ${fileName}\n📦 ${formatBytes(size)}`
-    }, { quoted });
+    const buildUploadText = (elapsedSec, dots) =>
+        `📤 *Uploading to WhatsApp${dots}*\n\n` +
+        `📄 *File:* ${fileName}\n` +
+        `📦 *Size:* ${formatBytes(size)}\n` +
+        `✅ *Downloaded:* ${formatSpeed(dlAvgSpeed)} (${formatDuration(dlDurationSec)})\n` +
+        `⏱️ *Upload Elapsed:* ${formatDuration(elapsedSec)}`;
+
+    await editStatus(buildUploadText(0, '.'), true);
+
+    let dotCount = 1;
+    const uploadTimer = setInterval(() => {
+        dotCount = (dotCount % 3) + 1;
+        const elapsedSec = (Date.now() - ulStartTime) / 1000;
+        editStatus(buildUploadText(elapsedSec, '.'.repeat(dotCount)));
+    }, 3000);
 
     const caption = `🎬 *${title}*\n\n✅ Downloaded successfully\n📄 ${fileName}\n📦 ${formatBytes(size)}\n\n> VORTEX MD`;
 
-    if (isVideo) {
-        await socket.sendMessage(sender, { video: fileBuffer, caption, mimetype: mimeType }, { quoted });
-    } else {
-        await socket.sendMessage(sender, { document: fileBuffer, fileName, mimetype: mimeType, caption }, { quoted });
+    try {
+        if (isVideo) {
+            await socket.sendMessage(sender, { video: fileBuffer, caption, mimetype: mimeType }, { quoted });
+        } else {
+            await socket.sendMessage(sender, { document: fileBuffer, fileName, mimetype: mimeType, caption }, { quoted });
+        }
+    } finally {
+        clearInterval(uploadTimer);
+        fileBuffer = null;
     }
 
-    fileBuffer = null;
+    const ulDurationSec = Math.max(0.1, (Date.now() - ulStartTime) / 1000);
+    const ulAvgSpeed = size / ulDurationSec;
+
+    await editStatus(
+        `✅ *Transfer Complete!*\n\n` +
+        `📄 *File:* ${fileName}\n` +
+        `📦 *Size:* ${formatBytes(size)}\n` +
+        `⬇️ *Download:* ${formatSpeed(dlAvgSpeed)} (${formatDuration(dlDurationSec)})\n` +
+        `⬆️ *Upload:* ${formatSpeed(ulAvgSpeed)} (${formatDuration(ulDurationSec)})\n\n` +
+        `> *VORTEX MD*`,
+        true
+    );
 }
 
 // ==================== PLUGIN ====================
@@ -472,7 +596,7 @@ module.exports = {
                 if (!receivedMsg.message) return;
                 if (!receivedMsg.key || receivedMsg.key.remoteJid !== sender) return;
 
-                const message = receivedMsg.message;
+                const message = receivedMsg.message.ephemeralMessage?.message || receivedMsg.message;
                 const senderID = receivedMsg.key.remoteJid;
                 let selectedOption = '';
 
@@ -554,6 +678,7 @@ module.exports = {
                                 return await socket.sendMessage(senderID, { text: '❌ *No download links found for this movie.*' }, { quoted: receivedMsg });
                             }
 
+                            session.movieTitle = details.title;
                             session.movieLinks = details.downloads;
                             const dlRows = details.downloads.map((d, i) => ({
                                 title: d.quality,
@@ -635,32 +760,45 @@ module.exports = {
                         if (selectedOption.startsWith('cine_dl_m_')) {
                             const linkIdx = parseInt(selectedOption.replace('cine_dl_m_', ''));
                             dlObj = session.movieLinks[linkIdx];
-                            downloadTitle = 'Movie Download';
+                            downloadTitle = session.movieTitle || 'Movie Download';
                         } else if (selectedOption.startsWith('cine_dl_e_')) {
                             const parts = selectedOption.replace('cine_dl_e_', '').split('_');
                             const epIdx = parseInt(parts[0]);
                             const linkIdx = parseInt(parts[1]);
                             dlObj = session.epDownloadsMap[epIdx] ? session.epDownloadsMap[epIdx][linkIdx] : null;
-                            downloadTitle = 'Episode Download';
+                            const ep = session.seriesDetails?.episodes?.find(e => e.originalIndex === epIdx);
+                            downloadTitle = ep
+                                ? `${session.seriesDetails.title} (S${ep.season}E${ep.episode})`
+                                : 'Episode Download';
                         }
 
                         if (!dlObj) return;
 
                         session.isDownloading = true;
+                        let statusMsg = null;
 
                         try {
                             await socket.sendMessage(senderID, { react: { text: '🔄', key: receivedMsg.key } });
-                            await socket.sendMessage(senderID, { text: '🔄 *Resolving download link...*' }, { quoted: receivedMsg });
+                            statusMsg = await socket.sendMessage(senderID, {
+                                text: `🔄 *Resolving download link...*\n\n🎬 ${downloadTitle}`
+                            }, { quoted: receivedMsg });
 
                             const srcLink = await resolveToCloudLink(dlObj.link);
-                            await downloadFromCloud(srcLink, socket, senderID, receivedMsg, downloadTitle);
+                            await downloadFromCloud(srcLink, socket, senderID, receivedMsg, downloadTitle, statusMsg?.key);
 
                             await socket.sendMessage(senderID, { react: { text: '✅', key: receivedMsg.key } });
 
                         } catch (err) {
                             console.error('Download Error:', err.message);
                             await socket.sendMessage(senderID, { react: { text: '❌', key: receivedMsg.key } });
-                            await socket.sendMessage(senderID, { text: `❌ *Error:* ${err.message}` }, { quoted: receivedMsg });
+                            if (statusMsg?.key) {
+                                await socket.sendMessage(senderID, {
+                                    text: `❌ *Error:* ${err.message}`,
+                                    edit: statusMsg.key
+                                }).catch(() => {});
+                            } else {
+                                await socket.sendMessage(senderID, { text: `❌ *Error:* ${err.message}` }, { quoted: receivedMsg });
+                            }
                         } finally {
                             session.isDownloading = false;
                         }
@@ -680,6 +818,7 @@ module.exports = {
                 timeout: sessionTimeout,
                 searchResults: results,
                 seriesDetails: null,
+                movieTitle: '',
                 movieLinks: [],
                 epDownloadsMap: {},
                 isDownloading: false
