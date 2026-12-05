@@ -2,11 +2,22 @@ const axios = require('axios');
 const yts = require('yt-search');
 const { generateWAMessageFromContent, proto, prepareWAMessageMedia } = require('baileys');
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
+const { execFile, execFileSync } = require('child_process');
 
-const API_BASE = 'https://vortex-api-theta.vercel.app/download/ytmp4';
+let ffmpegPath = null;
+try {
+    ffmpegPath = require('ffmpeg-static');
+} catch {
+    ffmpegPath = null;
+}
+
 const QUALITIES = ['144', '240', '360', '480', '720', '1080'];
+const LOCAL_YTDLP_PATH = path.join(os.tmpdir(), 'yt-dlp');
+const COOKIES_PATH = path.join(os.tmpdir(), 'yt_cookies.txt');
+let ytdlpDownloadPromise = null;
 
 async function searchYT(query) {
     const r = await yts(query);
@@ -15,74 +26,117 @@ async function searchYT(query) {
     return videos[0];
 }
 
-// 1. Primary & Fallback Download API
-async function downloadYT(url, quality) {
-    // පළමු උත්සාහය: Vortex API
+function hasCommand(cmd) {
     try {
-        const { data } = await axios.get(`${API_BASE}?url=${encodeURIComponent(url)}&quality=${quality}`, { timeout: 30000 });
-        if (data && data.status && data.result?.dl_link) {
-            return data.result;
-        }
-    } catch (err) {
-        console.warn('Vortex API failed, trying fallback API...');
+        execFileSync(cmd, ['--version'], { stdio: 'ignore' });
+        return true;
+    } catch {
+        return false;
     }
-
-    // දෙවන උත්සාහය: Backup YTMP4 API (Failover)
-    try {
-        const res = await axios.get(`https://api.siputzx.my.id/api/d/ytmp4?url=${encodeURIComponent(url)}`, { timeout: 30000 });
-        if (res.data?.status && res.data?.data?.dl) {
-            return {
-                title: res.data.data.title,
-                dl_link: res.data.data.dl
-            };
-        }
-    } catch (e) {
-        // තුන්වන උත්සාහය: තවත් Backup API එකක්
-        const res2 = await axios.get(`https://api.giftedtech.my.id/api/download/ytmp4?apikey=gifted&url=${encodeURIComponent(url)}`, { timeout: 30000 });
-        if (res2.data?.success && res2.data?.result?.download_url) {
-            return {
-                title: res2.data.result.title,
-                dl_link: res2.data.result.download_url
-            };
-        }
-    }
-
-    throw new Error('All download APIs failed. YouTube might have blocked requests.');
 }
 
-// 2. Server Block නොවී File එක බාගැනීම
-async function downloadToFile(url, filePath) {
-    const response = await axios({
-        url,
-        method: 'GET',
-        responseType: 'stream',
-        headers: {
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
-            'Accept': '*/*',
-            'Accept-Encoding': 'gzip, deflate, br',
-            'Connection': 'keep-alive'
-        },
-        timeout: 120000
-    });
+// yt-dlp binary එක හොයාගන්නවා — නැත්නම් standalone Linux binary එක auto download කරනවා
+async function getYtDlpPath() {
+    if (hasCommand('yt-dlp')) return 'yt-dlp';
+
+    if (fs.existsSync(LOCAL_YTDLP_PATH) && fs.statSync(LOCAL_YTDLP_PATH).size > 1000000) {
+        try {
+            fs.chmodSync(LOCAL_YTDLP_PATH, 0o755);
+            return LOCAL_YTDLP_PATH;
+        } catch {}
+    }
+
+    if (!ytdlpDownloadPromise) {
+        ytdlpDownloadPromise = (async () => {
+            const tempBin = `${LOCAL_YTDLP_PATH}.tmp`;
+            const binUrl = 'https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux';
+            const response = await axios({
+                url: binUrl,
+                method: 'GET',
+                responseType: 'stream',
+                timeout: 60000
+            });
+
+            await new Promise((resolve, reject) => {
+                const writer = fs.createWriteStream(tempBin);
+                response.data.pipe(writer);
+                writer.on('error', reject);
+                writer.on('finish', resolve);
+            });
+
+            fs.renameSync(tempBin, LOCAL_YTDLP_PATH);
+            fs.chmodSync(LOCAL_YTDLP_PATH, 0o755);
+            return LOCAL_YTDLP_PATH;
+        })().finally(() => {
+            ytdlpDownloadPromise = null;
+        });
+    }
+
+    return ytdlpDownloadPromise;
+}
+
+// Optional: Railway Variables වල YT_COOKIES දාලා තියෙනවා නම් විතරක් use වෙනවා
+function prepareCookiesFile() {
+    const raw = (process.env.YT_COOKIES || '').trim();
+    if (!raw) return null;
+    try {
+        const content = raw.includes('# Netscape') || raw.includes('.youtube.com')
+            ? raw
+            : Buffer.from(raw, 'base64').toString('utf8');
+        fs.writeFileSync(COOKIES_PATH, content, 'utf8');
+        return COOKIES_PATH;
+    } catch {
+        return null;
+    }
+}
+
+async function downloadWithYtDlp(url, quality, outputPath) {
+    const ytdlpBin = await getYtDlpPath();
+    const activeFfmpeg = ffmpegPath || (hasCommand('ffmpeg') ? 'ffmpeg' : null);
+    const hasFfmpeg = Boolean(activeFfmpeg);
+    const cookiesFile = prepareCookiesFile();
+
+    const formatSelector = hasFfmpeg
+        ? `bestvideo[height<=${quality}][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=${quality}]+bestaudio/best[height<=${quality}][ext=mp4]/best[height<=${quality}]/best`
+        : `best[height<=${quality}][ext=mp4]/best[ext=mp4]/best`;
+
+    const args = [
+        '--no-playlist',
+        '--no-warnings',
+        '--geo-bypass',
+        '--extractor-args', 'youtube:player_client=android_vr,tv,web',
+        '-f', formatSelector,
+        '-o', outputPath
+    ];
+
+    if (hasFfmpeg) {
+        args.push('--ffmpeg-location', activeFfmpeg, '--merge-output-format', 'mp4');
+    }
+
+    if (cookiesFile) {
+        args.push('--cookies', cookiesFile);
+    }
+
+    args.push(url);
 
     return new Promise((resolve, reject) => {
-        const writer = fs.createWriteStream(filePath);
-        response.data.pipe(writer);
-        let error = null;
-        writer.on('error', err => {
-            error = err;
-            writer.close();
-            reject(err);
-        });
-        writer.on('close', () => {
-            if (!error) resolve(true);
+        execFile(ytdlpBin, args, { timeout: 180000, maxBuffer: 10 * 1024 * 1024 }, (err, stdout, stderr) => {
+            if (err) {
+                const errMsg = (stderr || err.message || '').trim();
+                if (/sign in to confirm|not a bot/i.test(errMsg)) {
+                    return reject(new Error('YouTube bot check triggered on Railway IP. Add YT_COOKIES in Railway Variables.'));
+                }
+                const lastLine = errMsg.split('\n').filter(Boolean).pop();
+                return reject(new Error(lastLine || 'yt-dlp download failed'));
+            }
+            resolve(outputPath);
         });
     });
 }
 
 module.exports = {
     command: ['yt', 'ytdl', 'youtube', 'video'],
-    description: 'Download YouTube Videos',
+    description: 'Download YouTube Videos using yt-dlp',
 
     handler: async ({ socket, msg, sender, args, prefix }) => {
         try {
@@ -110,13 +164,8 @@ module.exports = {
                 videoUrl = input.split('&')[0];
                 try {
                     const videoId = videoUrl.match(/(?:youtu\.be\/|v=|shorts\/)([\w-]+)/)?.[1];
-                    if (videoId) {
-                        const videoDetails = await yts({ videoId });
-                        ytdata = videoDetails;
-                    } else {
-                        ytdata = { title: 'YouTube Video', url: videoUrl };
-                    }
-                } catch (e) {
+                    ytdata = videoId ? await yts({ videoId }) : { title: 'YouTube Video', url: videoUrl };
+                } catch {
                     ytdata = { title: 'YouTube Video', url: videoUrl };
                 }
             } else {
@@ -220,19 +269,8 @@ module.exports = {
                         content: [
                             {
                                 tag: 'interactive',
-                                attrs: {
-                                    type: 'native_flow',
-                                    v: '1'
-                                },
-                                content: [
-                                    {
-                                        tag: 'native_flow',
-                                        attrs: {
-                                            v: '9',
-                                            name: 'mixed'
-                                        }
-                                    }
-                                ]
+                                attrs: { type: 'native_flow', v: '1' },
+                                content: [{ tag: 'native_flow', attrs: { v: '9', name: 'mixed' } }]
                             }
                         ]
                     }
@@ -240,7 +278,6 @@ module.exports = {
             });
 
             const menuMsgId = fullMsg.key.id;
-
             await socket.sendMessage(sender, { react: { text: '✅', key: msg.key } });
 
             const replyHandler = async (msgData) => {
@@ -259,7 +296,7 @@ module.exports = {
                         try {
                             const params = JSON.parse(message.interactiveResponseMessage.nativeFlowResponseMessage.paramsJson);
                             selectedOption = params.id || params.rowId || '';
-                        } catch (e) {}
+                        } catch {}
                     }
                 } else if (message.extendedTextMessage?.contextInfo?.stanzaId === menuMsgId) {
                     selectedOption = (message.conversation || message.extendedTextMessage?.text || '').trim();
@@ -271,22 +308,21 @@ module.exports = {
                     socket.ev.off('messages.upsert', replyHandler);
 
                     const formatType = match[1];
-                    const qualityIndex = parseInt(match[2]) - 1;
-                    const quality = QUALITIES[qualityIndex];
+                    const quality = QUALITIES[parseInt(match[2], 10) - 1];
                     const isVideo = formatType === '1';
 
                     await socket.sendMessage(senderID, { react: { text: '⏳', key: reply.key } });
 
-                    let tempFilePath = '';
+                    const tempFilePath = path.join(os.tmpdir(), `vortex_yt_${crypto.randomBytes(6).toString('hex')}.mp4`);
 
                     try {
-                        const result = await downloadYT(videoUrl, quality);
-                        const dlUrl = result.dl_link;
+                        await downloadWithYtDlp(videoUrl, quality, tempFilePath);
 
-                        const title = (ytdata.title && ytdata.title !== 'YouTube Video')
-                            ? ytdata.title
-                            : (result.title && result.title !== 'YouTube Video' ? result.title : 'YouTube Video');
+                        if (!fs.existsSync(tempFilePath) || fs.statSync(tempFilePath).size < 10000) {
+                            throw new Error('Downloaded file is empty or corrupted.');
+                        }
 
+                        const title = ytdata.title || 'YouTube Video';
                         const caption = `🎬 *VORTEX MD | YouTube Downloader*\n\n` +
                             `📌 *${title}*\n` +
                             `🎬 Quality: ${quality}p\n` +
@@ -296,41 +332,31 @@ module.exports = {
                         const safeTitle = title.replace(/[^a-zA-Z0-9\s_-]/g, '').trim().replace(/\s+/g, '_') || 'video';
                         const fileName = `${safeTitle}_${quality}p.mp4`;
 
-                        tempFilePath = path.join(__dirname, `${crypto.randomBytes(6).toString('hex')}.mp4`);
-
-                        await downloadToFile(dlUrl, tempFilePath);
-
-                        const stats = fs.statSync(tempFilePath);
-                        if (stats.size < 10000) {
-                            throw new Error("File blocked or corrupted (Size too small).");
-                        }
-
                         if (isVideo) {
                             await socket.sendMessage(senderID, {
                                 video: { url: tempFilePath },
                                 mimetype: 'video/mp4',
-                                caption: caption
+                                caption
                             }, { quoted: reply });
                         } else {
                             await socket.sendMessage(senderID, {
                                 document: { url: tempFilePath },
                                 mimetype: 'video/mp4',
-                                fileName: fileName,
-                                caption: caption
+                                fileName,
+                                caption
                             }, { quoted: reply });
                         }
 
                         await socket.sendMessage(senderID, { react: { text: '✅', key: reply.key } });
-
                     } catch (e) {
-                        console.error('YT download error:', e.message);
+                        console.error('YT yt-dlp error:', e.message);
                         await socket.sendMessage(senderID, {
-                            text: `❌ *Download failed:* ${e.message}\n\nPlease try again in a few moments.`
+                            text: `❌ *Download failed:* ${e.message}`
                         }, { quoted: reply });
                         await socket.sendMessage(senderID, { react: { text: '❌', key: reply.key } });
                     } finally {
-                        if (tempFilePath && fs.existsSync(tempFilePath)) {
-                            try { fs.unlinkSync(tempFilePath); } catch (err) {}
+                        if (fs.existsSync(tempFilePath)) {
+                            try { fs.unlinkSync(tempFilePath); } catch {}
                         }
                     }
                 }
