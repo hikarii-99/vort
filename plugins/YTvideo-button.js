@@ -5,19 +5,8 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
-const { execFile, execFileSync } = require('child_process');
-
-let ffmpegPath = null;
-try {
-    ffmpegPath = require('ffmpeg-static');
-} catch {
-    ffmpegPath = null;
-}
 
 const QUALITIES = ['144', '240', '360', '480', '720', '1080'];
-const LOCAL_YTDLP_PATH = path.join(os.tmpdir(), 'yt-dlp');
-const COOKIES_PATH = path.join(os.tmpdir(), 'yt_cookies.txt');
-let ytdlpDownloadPromise = null;
 
 async function searchYT(query) {
     const r = await yts(query);
@@ -26,117 +15,48 @@ async function searchYT(query) {
     return videos[0];
 }
 
-function hasCommand(cmd) {
-    try {
-        execFileSync(cmd, ['--version'], { stdio: 'ignore' });
-        return true;
-    } catch {
-        return false;
-    }
-}
+async function downloadFromOracleBackend(videoUrl, quality, outputPath) {
+    const baseUrl = (process.env.YT_BACKEND_URL || '').replace(/\/+$/, '');
+    const apiKey = (process.env.YT_BACKEND_KEY || 'vortex_secret_123').trim();
 
-// yt-dlp binary එක හොයාගන්නවා — නැත්නම් standalone Linux binary එක auto download කරනවා
-async function getYtDlpPath() {
-    if (hasCommand('yt-dlp')) return 'yt-dlp';
-
-    if (fs.existsSync(LOCAL_YTDLP_PATH) && fs.statSync(LOCAL_YTDLP_PATH).size > 1000000) {
-        try {
-            fs.chmodSync(LOCAL_YTDLP_PATH, 0o755);
-            return LOCAL_YTDLP_PATH;
-        } catch {}
+    if (!baseUrl) {
+        throw new Error('YT_BACKEND_URL is not configured in Railway Variables.');
     }
 
-    if (!ytdlpDownloadPromise) {
-        ytdlpDownloadPromise = (async () => {
-            const tempBin = `${LOCAL_YTDLP_PATH}.tmp`;
-            const binUrl = 'https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux';
-            const response = await axios({
-                url: binUrl,
-                method: 'GET',
-                responseType: 'stream',
-                timeout: 60000
-            });
+    const endpoint = `${baseUrl}/download?url=${encodeURIComponent(videoUrl)}&quality=${encodeURIComponent(quality)}&key=${encodeURIComponent(apiKey)}`;
 
-            await new Promise((resolve, reject) => {
-                const writer = fs.createWriteStream(tempBin);
-                response.data.pipe(writer);
-                writer.on('error', reject);
-                writer.on('finish', resolve);
-            });
-
-            fs.renameSync(tempBin, LOCAL_YTDLP_PATH);
-            fs.chmodSync(LOCAL_YTDLP_PATH, 0o755);
-            return LOCAL_YTDLP_PATH;
-        })().finally(() => {
-            ytdlpDownloadPromise = null;
-        });
-    }
-
-    return ytdlpDownloadPromise;
-}
-
-// Optional: Railway Variables වල YT_COOKIES දාලා තියෙනවා නම් විතරක් use වෙනවා
-function prepareCookiesFile() {
-    const raw = (process.env.YT_COOKIES || '').trim();
-    if (!raw) return null;
-    try {
-        const content = raw.includes('# Netscape') || raw.includes('.youtube.com')
-            ? raw
-            : Buffer.from(raw, 'base64').toString('utf8');
-        fs.writeFileSync(COOKIES_PATH, content, 'utf8');
-        return COOKIES_PATH;
-    } catch {
-        return null;
-    }
-}
-
-async function downloadWithYtDlp(url, quality, outputPath) {
-    const ytdlpBin = await getYtDlpPath();
-    const activeFfmpeg = ffmpegPath || (hasCommand('ffmpeg') ? 'ffmpeg' : null);
-    const hasFfmpeg = Boolean(activeFfmpeg);
-    const cookiesFile = prepareCookiesFile();
-
-    const formatSelector = hasFfmpeg
-        ? `bestvideo[height<=${quality}][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=${quality}]+bestaudio/best[height<=${quality}][ext=mp4]/best[height<=${quality}]/best`
-        : `best[height<=${quality}][ext=mp4]/best[ext=mp4]/best`;
-
-    const args = [
-        '--no-playlist',
-        '--no-warnings',
-        '--geo-bypass',
-        '--extractor-args', 'youtube:player_client=android_vr,tv,web',
-        '-f', formatSelector,
-        '-o', outputPath
-    ];
-
-    if (hasFfmpeg) {
-        args.push('--ffmpeg-location', activeFfmpeg, '--merge-output-format', 'mp4');
-    }
-
-    if (cookiesFile) {
-        args.push('--cookies', cookiesFile);
-    }
-
-    args.push(url);
-
-    return new Promise((resolve, reject) => {
-        execFile(ytdlpBin, args, { timeout: 180000, maxBuffer: 10 * 1024 * 1024 }, (err, stdout, stderr) => {
-            if (err) {
-                const errMsg = (stderr || err.message || '').trim();
-                if (/sign in to confirm|not a bot/i.test(errMsg)) {
-                    return reject(new Error('YouTube bot check triggered on Railway IP. Add YT_COOKIES in Railway Variables.'));
-                }
-                const lastLine = errMsg.split('\n').filter(Boolean).pop();
-                return reject(new Error(lastLine || 'yt-dlp download failed'));
-            }
-            resolve(outputPath);
-        });
+    const response = await axios({
+        method: 'GET',
+        url: endpoint,
+        responseType: 'stream',
+        timeout: 240000,
+        validateStatus: () => true
     });
+
+    if (response.status !== 200) {
+        let errText = `Backend HTTP ${response.status}`;
+        try {
+            const chunks = [];
+            for await (const chunk of response.data) chunks.push(chunk);
+            const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+            if (parsed?.error) errText = parsed.error;
+        } catch {}
+        throw new Error(errText);
+    }
+
+    await new Promise((resolve, reject) => {
+        const writer = fs.createWriteStream(outputPath);
+        response.data.pipe(writer);
+        writer.on('error', reject);
+        writer.on('finish', resolve);
+    });
+
+    return outputPath;
 }
 
 module.exports = {
     command: ['yt', 'ytdl', 'youtube', 'video'],
-    description: 'Download YouTube Videos using yt-dlp',
+    description: 'Download YouTube Videos via Oracle yt-dlp Backend',
 
     handler: async ({ socket, msg, sender, args, prefix }) => {
         try {
@@ -316,7 +236,7 @@ module.exports = {
                     const tempFilePath = path.join(os.tmpdir(), `vortex_yt_${crypto.randomBytes(6).toString('hex')}.mp4`);
 
                     try {
-                        await downloadWithYtDlp(videoUrl, quality, tempFilePath);
+                        await downloadFromOracleBackend(videoUrl, quality, tempFilePath);
 
                         if (!fs.existsSync(tempFilePath) || fs.statSync(tempFilePath).size < 10000) {
                             throw new Error('Downloaded file is empty or corrupted.');
@@ -349,7 +269,7 @@ module.exports = {
 
                         await socket.sendMessage(senderID, { react: { text: '✅', key: reply.key } });
                     } catch (e) {
-                        console.error('YT yt-dlp error:', e.message);
+                        console.error('YT Oracle Backend error:', e.message);
                         await socket.sendMessage(senderID, {
                             text: `❌ *Download failed:* ${e.message}`
                         }, { quoted: reply });
