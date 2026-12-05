@@ -29,7 +29,9 @@
     "teleproto": "1.229.0",
     "node-webpmux": "^3.1.7",
     "ffmpeg-static": "^5.2.0",
-    "form-data": "4.0.6"
+    "form-data": "4.0.6",
+    "ffmpeg-static": "^5.2.0"
+
   },
   "engines": {
     "node": ">=20"
@@ -38,8 +40,7 @@
     "whatsapp",
     "bot",
     "multi-device",
-    "baileys",
-    "sula-md"
+    "baileys"
   ],
   "author": "𝗣𝗮𝗻𝘀𝗶𝗹𝘂 𝗡𝗲𝘁𝗵𝗺𝗶𝗻𝗮"
 }
