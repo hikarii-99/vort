@@ -9,47 +9,47 @@ const { downloadContentFromMessage } = baileys;
 if (!global.viewOnceCache) {
     global.viewOnceCache = new Map();
 }
+if (!global.lastViewOnceByChat) {
+    global.lastViewOnceByChat = new Map();
+}
 const attachedSockets = new WeakSet();
 
-function isWrappedViewOnce(rawMessage) {
-    if (!rawMessage) return false;
-    const keys = Object.keys(rawMessage).join(',');
-    if (/viewOnceMessage/i.test(keys)) return true;
-    if (rawMessage.ephemeralMessage?.message) {
-        return isWrappedViewOnce(rawMessage.ephemeralMessage.message);
-    }
-    return false;
-}
-
 function extractViewOnceMedia(rawMessage) {
-    if (!rawMessage) return null;
+    if (!rawMessage || typeof rawMessage !== 'object') return null;
 
     let msg = rawMessage;
-    for (let i = 0; i < 6; i++) {
-        if (msg.ephemeralMessage?.message) {
+    let foundViewOnceWrapper = false;
+
+    for (let i = 0; i < 10; i++) {
+        if (msg.deviceSentMessage?.message) {
+            msg = msg.deviceSentMessage.message;
+        } else if (msg.ephemeralMessage?.message) {
             msg = msg.ephemeralMessage.message;
         } else if (msg.viewOnceMessage?.message) {
+            foundViewOnceWrapper = true;
             msg = msg.viewOnceMessage.message;
         } else if (msg.viewOnceMessageV2?.message) {
+            foundViewOnceWrapper = true;
             msg = msg.viewOnceMessageV2.message;
         } else if (msg.viewOnceMessageV2Extension?.message) {
+            foundViewOnceWrapper = true;
             msg = msg.viewOnceMessageV2Extension.message;
         } else if (msg.documentWithCaptionMessage?.message) {
             msg = msg.documentWithCaptionMessage.message;
+        } else if (msg.editedMessage?.message) {
+            msg = msg.editedMessage.message;
         } else {
             break;
         }
     }
 
-    const wrapped = isWrappedViewOnce(rawMessage);
-
-    if (msg.imageMessage && (msg.imageMessage.viewOnce || wrapped)) {
+    if (msg.imageMessage && (msg.imageMessage.viewOnce || foundViewOnceWrapper)) {
         return { type: 'image', media: msg.imageMessage };
     }
-    if (msg.videoMessage && (msg.videoMessage.viewOnce || wrapped)) {
+    if (msg.videoMessage && (msg.videoMessage.viewOnce || foundViewOnceWrapper)) {
         return { type: 'video', media: msg.videoMessage };
     }
-    if (msg.audioMessage && (msg.audioMessage.viewOnce || wrapped)) {
+    if (msg.audioMessage && (msg.audioMessage.viewOnce || foundViewOnceWrapper)) {
         return { type: 'audio', media: msg.audioMessage };
     }
 
@@ -67,6 +67,13 @@ function initViewOnceCache(socket) {
             const extracted = extractViewOnceMedia(m.message);
             if (extracted && extracted.media?.mediaKey) {
                 global.viewOnceCache.set(m.key.id, extracted);
+                if (m.key.remoteJid) {
+                    global.lastViewOnceByChat.set(m.key.remoteJid, {
+                        id: m.key.id,
+                        data: extracted,
+                        time: Date.now()
+                    });
+                }
                 if (global.viewOnceCache.size > 150) {
                     const firstKey = global.viewOnceCache.keys().next().value;
                     global.viewOnceCache.delete(firstKey);
@@ -95,7 +102,11 @@ module.exports = {
         try {
             initViewOnceCache(socket);
 
-            const content = msg.message?.ephemeralMessage?.message || msg.message;
+            const content =
+                msg.message?.deviceSentMessage?.message ||
+                msg.message?.ephemeralMessage?.message ||
+                msg.message;
+
             const contextInfo =
                 content?.extendedTextMessage?.contextInfo ||
                 content?.imageMessage?.contextInfo ||
@@ -112,20 +123,29 @@ module.exports = {
 
             await socket.sendMessage(sender, { react: { text: '⏳', key: msg.key } });
 
-            // මුලින්ම cache එකෙන් බලනවා (mediaKey එක්කම තියෙන්නේ එතන), නැත්නම් quotedMsg එකෙන් ගන්නවා
-            let target = (stanzaId && global.viewOnceCache.get(stanzaId)) || extractViewOnceMedia(quotedMsg);
+            // 1. Exact stanzaId එකෙන් cache එක බලනවා
+            let target = stanzaId ? global.viewOnceCache.get(stanzaId) : null;
 
-            if (!target) {
-                await socket.sendMessage(sender, { react: { text: '❌', key: msg.key } });
-                return await socket.sendMessage(sender, {
-                    text: '❌ *Not a View Once message.*'
-                }, { quoted: msg });
+            // 2. Quoted message එකේම mediaKey තියෙනවා නම් ඒක ගන්නවා
+            if (!target || !target.media?.mediaKey) {
+                const fromQuoted = extractViewOnceMedia(quotedMsg);
+                if (fromQuoted?.media?.mediaKey) {
+                    target = fromQuoted;
+                }
             }
 
-            if (!target.media?.mediaKey || (!target.media?.url && !target.media?.directPath)) {
+            // 3. Fallback: මේ chat එකේ අන්තිම විනාඩි 10 ඇතුළත ආපු View Once එක ගන්නවා
+            if (!target || !target.media?.mediaKey) {
+                const lastInChat = global.lastViewOnceByChat.get(sender);
+                if (lastInChat && (Date.now() - lastInChat.time < 10 * 60 * 1000)) {
+                    target = lastInChat.data;
+                }
+            }
+
+            if (!target || !target.media?.mediaKey || (!target.media?.url && !target.media?.directPath)) {
                 await socket.sendMessage(sender, { react: { text: '❌', key: msg.key } });
                 return await socket.sendMessage(sender, {
-                    text: '❌ *Media key not found in cache!* (Sent before bot started)'
+                    text: '❌ *Media key not found!* (Make sure `vv.init(socket)` is added in `pair.js` and send a fresh View Once)'
                 }, { quoted: msg });
             }
 
