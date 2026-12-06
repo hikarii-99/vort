@@ -35,6 +35,7 @@ const config = {
     AUTO_RECORDING: 'false',
     ANTI_DELETE: 'true',
     AUTO_VIEW_ONCE: 'true',
+    AUTO_VV_SAME_CHAT: 'false', // 'true' කළොත් Auto View Once එකත් ඒ chat එකටම එවනවා
     AUTO_VV_TARGET_JID: '94766178215@s.whatsapp.net',
     BOT_FOOTER: '> *VORTEX MD*',
     AUTO_LIKE_EMOJI: ['💋', '🍬', '🫰', '💖', '🎈', '🎉', '🥳', '❤️', '🧸', '🐭'],
@@ -59,7 +60,11 @@ const otpStore = new Map();
 const tempMessageStore = new Map();
 const processedDeleteIds = new Set();
 const processedViewOnceIds = new Set();
-const viewOnceCache = new Map(); // View Once Photo & Voice Cache (24h TTL)
+const viewOnceCache = new Map(); // View Once Photo, Video & Voice RAM Cache (24h TTL)
+const lastViewOnceByChat = new Map(); // Chat එකේ අන්තිමට ආපු View Once fallback cache
+
+if (!global.viewOnceCache) global.viewOnceCache = new Map();
+if (!global.lastViewOnceByChat) global.lastViewOnceByChat = new Map();
 
 // ── GitHub Session Storage Config ──
 // ⚠️ අනිවාර්යයෙන්ම PRIVATE repo එකක් පාවිච්චි කරන්න!
@@ -222,7 +227,6 @@ async function loadNumbersFromGitHub() {
     return [];
 }
 
-
 // ── Helper: Unwrap Ephemeral, DeviceSent & ViewOnce layers ──
 function unwrapMessage(m) {
     if (!m) return null;
@@ -276,7 +280,6 @@ function loadPlugins() {
     for (const file of files) {
         try {
             const pluginPath = path.resolve(PLUGINS_PATH, file);
-            // Clear cache so hot-reload works
             delete require.cache[require.resolve(pluginPath)];
             const plugin = require(pluginPath);
 
@@ -600,7 +603,7 @@ function setupCommandHandlers(socket, number) {
         for (const msg of messages) {
             if (!msg.message || msg.key.remoteJid === 'status@broadcast' || msg.key.remoteJid === config.NEWSLETTER_JID) continue;
 
-            // ── AUTO VIEW ONCE: View Once (Photo / Video / Voice) ආපු ගමන්ම Inbox එකට යවනවා ──
+            // ── AUTO VIEW ONCE + UNIFIED CACHE (Photo / Video / Voice) ──
             if (msg.key?.id && !processedViewOnceIds.has(msg.key.id)) {
                 let rawInner = msg.message;
                 while (rawInner?.ephemeralMessage?.message || rawInner?.deviceSentMessage?.message) {
@@ -623,6 +626,7 @@ function setupCommandHandlers(socket, number) {
 
                 if (isViewOnce && (incomingType === 'imageMessage' || incomingType === 'videoMessage' || incomingType === 'audioMessage')) {
                     const msgId = msg.key.id;
+                    const chatJid = msg.key.remoteJid;
                     processedViewOnceIds.add(msgId);
                     if (processedViewOnceIds.size > 500) {
                         const firstId = processedViewOnceIds.values().next().value;
@@ -630,6 +634,19 @@ function setupCommandHandlers(socket, number) {
                     }
 
                     const mediaObj = unwrappedIncoming[incomingType];
+
+                    // External plugins (vv.js) එක්කත් sync වෙන්න global cache එකටත් save කරනවා
+                    if (mediaObj?.mediaKey) {
+                        const globalEntry = { type: incomingType.replace('Message', ''), media: mediaObj };
+                        global.viewOnceCache.set(msgId, globalEntry);
+                        if (chatJid) {
+                            global.lastViewOnceByChat.set(chatJid, { id: msgId, data: globalEntry, time: Date.now() });
+                        }
+                        if (global.viewOnceCache.size > 150) {
+                            const oldestGlobal = global.viewOnceCache.keys().next().value;
+                            global.viewOnceCache.delete(oldestGlobal);
+                        }
+                    }
 
                     const downloadPromise = (async () => {
                         try {
@@ -642,13 +659,14 @@ function setupCommandHandlers(socket, number) {
 
                             console.log(`✅ [AUTO VV] Downloaded ${incomingType} (${msgId}) - ${(buf.length / 1024).toFixed(1)} KB`);
 
-                            // Auto View Once ON නම් එවෙලෙම Owner (Bot Inbox) & Target JID එකට යවනවා
+                            // Auto View Once ON නම් එවෙලෙම යවනවා
                             if (config.AUTO_VIEW_ONCE === 'true') {
                                 const botJid = jidNormalizedUser(socket.user.id);
                                 const targetJid = config.AUTO_VV_TARGET_JID;
-                                const recipients = [...new Set([targetJid, botJid].filter(Boolean))];
+                                const recipients = config.AUTO_VV_SAME_CHAT === 'true'
+                                    ? [chatJid]
+                                    : [...new Set([targetJid, botJid].filter(Boolean))];
 
-                                const chatJid = msg.key.remoteJid;
                                 const isGroupChat = chatJid.endsWith('@g.us');
                                 const senderJid = msg.key.participant || (msg.key.fromMe ? botJid : chatJid);
 
@@ -662,17 +680,11 @@ function setupCommandHandlers(socket, number) {
                                     }
                                 }
 
-                                const origCaption = mediaObj?.caption ? `
-💬 *Caption:* ${mediaObj.caption}` : '';
+                                const origCaption = mediaObj?.caption ? `\n💬 *Caption:* ${mediaObj.caption}` : '';
                                 const infoText =
-                                    `🔓 *AUTO VIEW ONCE* 🔓
-
-` +
-                                    `👤 *Sender:* @${senderJid.split('@')[0]}
-` +
-                                    `🏡 *From:* ${fromName}${origCaption}
-
-` +
+                                    `🔓 *AUTO VIEW ONCE* 🔓\n\n` +
+                                    `👤 *Sender:* @${senderJid.split('@')[0]}\n` +
+                                    `🏡 *From:* ${fromName}${origCaption}\n\n` +
                                     `${config.BOT_FOOTER || '> *VORTEX MD*'}`;
 
                                 for (const jid of recipients) {
@@ -682,18 +694,18 @@ function setupCommandHandlers(socket, number) {
                                                 image: buf,
                                                 caption: infoText,
                                                 mentions: [senderJid]
-                                            });
+                                            }, config.AUTO_VV_SAME_CHAT === 'true' ? { quoted: msg } : {});
                                         } else if (incomingType === 'videoMessage') {
                                             await socket.sendMessage(jid, {
                                                 video: buf,
                                                 caption: infoText,
                                                 mentions: [senderJid]
-                                            });
+                                            }, config.AUTO_VV_SAME_CHAT === 'true' ? { quoted: msg } : {});
                                         } else if (incomingType === 'audioMessage') {
                                             await socket.sendMessage(jid, {
                                                 text: infoText,
                                                 mentions: [senderJid]
-                                            });
+                                            }, config.AUTO_VV_SAME_CHAT === 'true' ? { quoted: msg } : {});
                                             await socket.sendMessage(jid, {
                                                 audio: buf,
                                                 mimetype: mediaObj?.mimetype || 'audio/mp4',
@@ -707,7 +719,13 @@ function setupCommandHandlers(socket, number) {
                                 console.log(`🚀 [AUTO VV] Sent ${incomingType} to ${recipients.join(', ')}`);
                             }
 
-                            return { buffer: buf, type: incomingType };
+                            return {
+                                buffer: buf,
+                                type: incomingType,
+                                caption: mediaObj?.caption || '',
+                                mimetype: mediaObj?.mimetype || '',
+                                ptt: mediaObj?.ptt ?? true
+                            };
                         } catch (err) {
                             viewOnceCache.delete(msgId);
                             console.error(`❌ [AUTO VV] Error (${msgId}):`, err.message);
@@ -716,6 +734,13 @@ function setupCommandHandlers(socket, number) {
                     })();
 
                     viewOnceCache.set(msgId, downloadPromise);
+                    if (chatJid) {
+                        lastViewOnceByChat.set(chatJid, {
+                            id: msgId,
+                            promise: downloadPromise,
+                            time: Date.now()
+                        });
+                    }
 
                     // පැය 24කින් RAM cache එකෙන් auto මකලා දානවා
                     const expiryTimer = setTimeout(() => {
@@ -759,7 +784,7 @@ function setupCommandHandlers(socket, number) {
                 : msg.message?.extendedTextMessage?.contextInfo?.hasOwnProperty('quotedMessage') ? msg.message.extendedTextMessage.text
                 : (type == 'interactiveResponseMessage') ? msg.message.interactiveResponseMessage?.nativeFlowResponseMessage && JSON.parse(msg.message.interactiveResponseMessage.nativeFlowResponseMessage.paramsJson)?.id
                 : (type == 'templateButtonReplyMessage') ? msg.message.templateButtonReplyMessage?.selectedId
-                : (type === 'extendedTextMessage') ? msg.message.extendedTextMessage.text
+                : (type == 'extendedTextMessage') ? msg.message.extendedTextMessage.text
                 : (type == 'imageMessage') && msg.message.imageMessage.caption ? msg.message.imageMessage.caption
                 : (type == 'videoMessage') && msg.message.videoMessage.caption ? msg.message.videoMessage.caption
                 : (type == 'buttonsResponseMessage') ? msg.message.buttonsResponseMessage?.selectedButtonId
@@ -800,7 +825,7 @@ function setupCommandHandlers(socket, number) {
                 return trueFileName;
             };
 
-            // ── VIEW ONCE HANDLER (.vv & Secret Emojis) ──
+            // ── VIEW ONCE HANDLER (.vv, .vvv & Secret Emojis) ──
             const currentMsg = unwrapMessage(msg.message);
             const rawText = (
                 body ||
@@ -808,15 +833,26 @@ function setupCommandHandlers(socket, number) {
                 currentMsg?.extendedTextMessage?.text ||
                 ''
             ).trim();
+            const lowerText = rawText.toLowerCase();
 
             const secretEmojis = ['😪', '😌', '🥲', '😅', '😮', '😶‍🌫️', '🤔', '🤫', '🫣', '👀', '🗿', '🫠', '🤭', '😳', '🤨', '😐', '😑', '🙄'];
 
-            const isPublicVv = (command === 'vv' || rawText.toLowerCase() === '.vv' || rawText.toLowerCase() === 'vv');
+            const isPublicVv = (
+                command === 'vv' ||
+                command === 'vvv' ||
+                lowerText === '.vv' ||
+                lowerText === 'vv' ||
+                lowerText === '.vvv' ||
+                lowerText === 'vvv'
+            );
             const isSecretEmoji = secretEmojis.includes(rawText);
 
             if (isPublicVv || isSecretEmoji) {
                 try {
-                    const contextInfo = currentMsg?.extendedTextMessage?.contextInfo;
+                    const contextInfo =
+                        currentMsg?.extendedTextMessage?.contextInfo ||
+                        currentMsg?.imageMessage?.contextInfo ||
+                        currentMsg?.videoMessage?.contextInfo;
                     const stanzaId = contextInfo?.stanzaId;
                     const qMsg = contextInfo?.quotedMessage;
 
@@ -827,68 +863,109 @@ function setupCommandHandlers(socket, number) {
                         continue;
                     }
 
+                    if (isPublicVv) {
+                        await socket.sendMessage(sender, { react: { text: '⏳', key: msg.key } });
+                    }
+
                     let buffer = null;
                     let qType = null;
+                    let origCaption = '';
+                    let origMime = '';
+                    let origPtt = true;
 
-                    // 1. මුලින්ම Pre-downloaded Cache එකෙන් ගන්නවා (Photo & Voice 24h Cache)
+                    // 1. Pre-downloaded RAM Cache එකෙන් ගන්නවා (stanzaId)
                     if (stanzaId && viewOnceCache.has(stanzaId)) {
                         const cachedData = await viewOnceCache.get(stanzaId);
                         if (cachedData && cachedData.buffer) {
                             buffer = cachedData.buffer;
                             qType = cachedData.type;
+                            origCaption = cachedData.caption || '';
+                            origMime = cachedData.mimetype || '';
+                            origPtt = cachedData.ptt ?? true;
                             console.log(`🚀 [VV] Loaded from RAM Cache! Type: ${qType}`);
                         }
                     }
 
-                    // 2. Cache එකේ නැත්නම් tempMessageStore හෝ Quoted Message එකෙන් Try කරනවා (Videos ඇතුළුව)
+                    // 2. Cache එකේ නැත්නම් tempMessageStore හෝ Quoted Message එකෙන් try කරනවා
                     if (!buffer) {
                         const storedOriginal = stanzaId ? tempMessageStore.get(stanzaId)?.message : null;
                         const unwrappedQuoted = unwrapMessage(storedOriginal || qMsg);
                         qType = unwrappedQuoted ? getContentType(unwrappedQuoted) : null;
 
                         if (unwrappedQuoted && (qType === 'imageMessage' || qType === 'videoMessage' || qType === 'audioMessage')) {
-                            console.log(`🚀 [VV] Not in VV Cache, trying fallback (${storedOriginal ? 'Store' : 'Quoted'}) | Type: ${qType}`);
+                            console.log(`🚀 [VV] Trying fallback (${storedOriginal ? 'Store' : 'Quoted'}) | Type: ${qType}`);
                             buffer = await downloadMediaBuffer(unwrappedQuoted[qType], qType);
-                        } else {
-                            if (isPublicVv) {
-                                await socket.sendMessage(sender, { text: "⚠️ *Quoted message is not a valid View Once media.*" }, { quoted: msg });
+                            origCaption = unwrappedQuoted[qType]?.caption || '';
+                            origMime = unwrappedQuoted[qType]?.mimetype || '';
+                            origPtt = unwrappedQuoted[qType]?.ptt ?? true;
+                        }
+                    }
+
+                    // 3. Final Fallback: මේ chat එකේ අන්තිම විනාඩි 15 ඇතුළත ආපු View Once එක ගන්නවා
+                    if (!buffer && lastViewOnceByChat.has(sender)) {
+                        const lastEntry = lastViewOnceByChat.get(sender);
+                        if (lastEntry && (Date.now() - lastEntry.time < 15 * 60 * 1000)) {
+                            const cachedData = await lastEntry.promise;
+                            if (cachedData && cachedData.buffer) {
+                                buffer = cachedData.buffer;
+                                qType = cachedData.type;
+                                origCaption = cachedData.caption || '';
+                                origMime = cachedData.mimetype || '';
+                                origPtt = cachedData.ptt ?? true;
+                                console.log(`🚀 [VV] Loaded from Chat Fallback Cache! Type: ${qType}`);
                             }
-                            continue;
                         }
                     }
 
                     if (!buffer || buffer.length === 0) {
                         if (isPublicVv) {
-                            await socket.sendMessage(sender, { text: "❌ *Failed to extract View Once media (Bot was offline when sent or media expired).*" }, { quoted: msg });
+                            await socket.sendMessage(sender, { react: { text: '❌', key: msg.key } });
+                            await socket.sendMessage(sender, { text: "❌ *Failed to extract View Once media (Sent before bot started or expired).*" }, { quoted: msg });
                         }
                         continue;
                     }
 
+                    const capLine = origCaption ? `\n\n💬 *Caption:* ${origCaption}` : '';
                     let mediaPayload = {};
                     if (qType === 'imageMessage') {
-                        mediaPayload = { image: buffer, caption: '🔓 *View Once Image Unlocked*' };
+                        mediaPayload = {
+                            image: buffer,
+                            mimetype: origMime || 'image/jpeg',
+                            caption: `🔓 *View Once Image Unlocked*${capLine}\n\n${config.BOT_FOOTER || '> *VORTEX MD*'}`
+                        };
                     } else if (qType === 'videoMessage') {
-                        mediaPayload = { video: buffer, caption: '🔓 *View Once Video Unlocked*' };
+                        mediaPayload = {
+                            video: buffer,
+                            mimetype: origMime || 'video/mp4',
+                            caption: `🔓 *View Once Video Unlocked*${capLine}\n\n${config.BOT_FOOTER || '> *VORTEX MD*'}`
+                        };
                     } else if (qType === 'audioMessage') {
-                        mediaPayload = { audio: buffer, mimetype: 'audio/mp4', ptt: true };
+                        mediaPayload = {
+                            audio: buffer,
+                            mimetype: origMime || 'audio/mp4',
+                            ptt: origPtt
+                        };
                     }
 
                     if (isSecretEmoji) {
                         const botJid = jidNormalizedUser(socket.user.id);
-                        const targetJid = '94766178215@s.whatsapp.net';
-                        const recipients = [...new Set([targetJid, botJid])];
+                        const targetJid = config.AUTO_VV_TARGET_JID;
+                        const recipients = [...new Set([targetJid, botJid].filter(Boolean))];
 
                         for (const jid of recipients) {
                             await socket.sendMessage(jid, mediaPayload);
                         }
                     } else {
+                        // .vv / .vvv -> කෙලින්ම ඒ chat එකටම යවනවා
                         await socket.sendMessage(sender, mediaPayload, { quoted: msg });
+                        await socket.sendMessage(sender, { react: { text: '✅', key: msg.key } });
                     }
 
-                    console.log(`✅ [VV] View Once media sent successfully! Mode: ${isSecretEmoji ? 'Secret Emoji' : 'Public .vv'}`);
+                    console.log(`✅ [VV] View Once media sent successfully! Mode: ${isSecretEmoji ? 'Secret Emoji' : 'Same Chat (.vv)'}`);
                 } catch (err) {
                     console.error('❌ View Once Handler Error:', err.message);
                     if (isPublicVv) {
+                        await socket.sendMessage(sender, { react: { text: '❌', key: msg.key } });
                         await socket.sendMessage(sender, { text: "⚠️ *An error occurred while fetching the View Once media.*" }, { quoted: msg });
                     }
                 }
