@@ -6,8 +6,9 @@ try {
 }
 const { downloadContentFromMessage } = baileys;
 
-// Incoming View Once messages තාවකාලිකව store කරගන්න cache එක (max 100)
-const viewOnceCache = new Map();
+if (!global.viewOnceCache) {
+    global.viewOnceCache = new Map();
+}
 const attachedSockets = new WeakSet();
 
 function isWrappedViewOnce(rawMessage) {
@@ -24,8 +25,6 @@ function extractViewOnceMedia(rawMessage) {
     if (!rawMessage) return null;
 
     let msg = rawMessage;
-
-    // Nested wrappers unwrap කිරීම
     for (let i = 0; i < 6; i++) {
         if (msg.ephemeralMessage?.message) {
             msg = msg.ephemeralMessage.message;
@@ -57,7 +56,7 @@ function extractViewOnceMedia(rawMessage) {
     return null;
 }
 
-function ensureCacheListener(socket) {
+function initViewOnceCache(socket) {
     if (!socket || attachedSockets.has(socket)) return;
     attachedSockets.add(socket);
 
@@ -66,11 +65,11 @@ function ensureCacheListener(socket) {
         for (const m of messages) {
             if (!m?.message || !m?.key?.id) continue;
             const extracted = extractViewOnceMedia(m.message);
-            if (extracted) {
-                viewOnceCache.set(m.key.id, extracted);
-                if (viewOnceCache.size > 100) {
-                    const firstKey = viewOnceCache.keys().next().value;
-                    viewOnceCache.delete(firstKey);
+            if (extracted && extracted.media?.mediaKey) {
+                global.viewOnceCache.set(m.key.id, extracted);
+                if (global.viewOnceCache.size > 150) {
+                    const firstKey = global.viewOnceCache.keys().next().value;
+                    global.viewOnceCache.delete(firstKey);
                 }
             }
         }
@@ -87,13 +86,14 @@ async function downloadToBuffer(mediaObj, mediaType) {
 }
 
 module.exports = {
-    command: ['vvv'],
-    description: 'Extract View Once Image, Video, or Audio',
+    command: ['vv', 'vvv'],
+    description: 'Extract View Once Image, Video, or Audio to the same chat',
     ownerOnly: false,
+    init: initViewOnceCache,
 
     handler: async ({ socket, msg, sender }) => {
         try {
-            ensureCacheListener(socket);
+            initViewOnceCache(socket);
 
             const content = msg.message?.ephemeralMessage?.message || msg.message;
             const contextInfo =
@@ -106,29 +106,26 @@ module.exports = {
 
             if (!quotedMsg) {
                 return await socket.sendMessage(sender, {
-                    text: '❌ *Please reply to a View Once image, video, or voice message with `.vv`*'
+                    text: '❌ *Please reply to a View Once image, video, or voice message.*'
                 }, { quoted: msg });
             }
 
             await socket.sendMessage(sender, { react: { text: '⏳', key: msg.key } });
 
-            // Quoted message එකෙන් ගන්න බලනවා, mediaKey නැත්නම් cache එකෙන් ගන්නවා
-            let target = extractViewOnceMedia(quotedMsg);
-            if ((!target || !target.media?.mediaKey) && stanzaId && viewOnceCache.has(stanzaId)) {
-                target = viewOnceCache.get(stanzaId);
-            }
+            // මුලින්ම cache එකෙන් බලනවා (mediaKey එක්කම තියෙන්නේ එතන), නැත්නම් quotedMsg එකෙන් ගන්නවා
+            let target = (stanzaId && global.viewOnceCache.get(stanzaId)) || extractViewOnceMedia(quotedMsg);
 
             if (!target) {
                 await socket.sendMessage(sender, { react: { text: '❌', key: msg.key } });
                 return await socket.sendMessage(sender, {
-                    text: '❌ *Not a View Once message, or WhatsApp blocked the media payload for this session.*'
+                    text: '❌ *Not a View Once message.*'
                 }, { quoted: msg });
             }
 
             if (!target.media?.mediaKey || (!target.media?.url && !target.media?.directPath)) {
                 await socket.sendMessage(sender, { react: { text: '❌', key: msg.key } });
                 return await socket.sendMessage(sender, {
-                    text: '❌ *Media key missing!* Re-pair the bot after applying the Baileys companion patch.'
+                    text: '❌ *Media key not found in cache!* (Sent before bot started)'
                 }, { quoted: msg });
             }
 
