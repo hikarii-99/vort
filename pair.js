@@ -1377,7 +1377,7 @@ async function EmpirePair(number, res, isReconnect = false) {
             },
             logger,
             printQRInTerminal: false,
-            browser: typeof Browsers.android === 'function' ? Browsers.android('13') : ['Android', 'Chrome', '13.0'],
+            browser: ["Ubuntu", "Chrome", "20.0.04"],
             syncFullHistory: false,
             markOnlineOnConnect: false
         });
