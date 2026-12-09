@@ -1,7 +1,7 @@
 const axios = require('axios');
 
 module.exports = {
-    command: ['tvseries', 'series', 'tv'],
+    command: ['tvseries2', 'series2', 'tv2'],
     description: 'Search and Download TV Series',
     ownerOnly: false,
 
