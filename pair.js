@@ -997,7 +997,7 @@ function setupCommandHandlers(socket, number) {
         buttons: templateButtons,
         headerType: 1,
         viewOnce: true,
-        image: { url: "https://raw.githubusercontent.com/hikarii-99/anime/refs/heads/main/welcome.jpg?token=GHSAT0AAAAAAEQ4UA4OMCKZRYD4KJWSMN6M2ZK2WAQ" },
+        image: { url: "https://raw.githubusercontent.com/hikarii-99/vortex-downloader/refs/heads/main/welcome.jpg" },
         caption: `VORTEX MD ALIVE NOW\n\n${captionText}`,
     }, { quoted: msg });
 
