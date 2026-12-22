@@ -383,10 +383,15 @@ async function sendInteractiveCard(socket, chat, quotedMsg, { imageUrl, bodyText
     return fullMsg.key.id;
 }
 
+// ── Helper: Parse single_select, quick_reply, legacy buttons & text replies ──
 function parseButtonReply(reply, targetMsgId) {
-    const message = reply.message?.ephemeralMessage?.message || reply.message;
+    const message =
+        reply.message?.ephemeralMessage?.message ||
+        reply.message?.deviceSentMessage?.message ||
+        reply.message;
     if (!message) return '';
 
+    // 1. single_select / native_flow reply
     if (message.interactiveResponseMessage?.nativeFlowResponseMessage) {
         const stanzaId = message.interactiveResponseMessage.contextInfo?.stanzaId;
         if (!stanzaId || stanzaId === targetMsgId) {
@@ -399,6 +404,23 @@ function parseButtonReply(reply, targetMsgId) {
         }
     }
 
+    // 2. quick_reply button (templateButtonReplyMessage)
+    if (message.templateButtonReplyMessage) {
+        const stanzaId = message.templateButtonReplyMessage.contextInfo?.stanzaId;
+        if (!stanzaId || stanzaId === targetMsgId) {
+            return String(message.templateButtonReplyMessage.selectedId || '').trim();
+        }
+    }
+
+    // 3. legacy buttonsResponseMessage
+    if (message.buttonsResponseMessage) {
+        const stanzaId = message.buttonsResponseMessage.contextInfo?.stanzaId;
+        if (!stanzaId || stanzaId === targetMsgId) {
+            return String(message.buttonsResponseMessage.selectedButtonId || '').trim();
+        }
+    }
+
+    // 4. normal text reply (1 / 2)
     if (message.extendedTextMessage?.contextInfo?.stanzaId === targetMsgId) {
         return String(message.conversation || message.extendedTextMessage?.text || '').trim();
     }
