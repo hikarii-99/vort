@@ -942,38 +942,68 @@ function setupCommandHandlers(socket, number) {
 
                 // ── Built-in commands ──
                 switch (command) {
-                    case 'alive': {
-                        const startTime = socketCreationTime.get(number) || Date.now();
-                        const uptime = Math.floor((Date.now() - startTime) / 1000);
-                        const hours = Math.floor(uptime / 3600);
-                        const minutes = Math.floor((uptime % 3600) / 60);
-                        const seconds = Math.floor(uptime % 60);
+                    
 
-                        const captionText = `\n╭————◉◉◉————🍁\n⏰ Bot Uptime: ${hours}h ${minutes}m ${seconds}s\n🟢 Active session: ${activeSockets.size}\n╰————◉◉◉————🍁\n\n🔢 Your Number: ${number}\n`;
+                        case 'alive': {
+    const startTime = socketCreationTime.get(number) || Date.now();
+    const uptime = Math.floor((Date.now() - startTime) / 1000);
+    const hours = Math.floor(uptime / 3600);
+    const minutes = Math.floor((uptime % 3600) / 60);
+    const seconds = Math.floor(uptime % 60);
 
-                        await socket.sendPresenceUpdate('recording', m.chat);
+    const captionText = `\n╭————◉◉◉————🍁\n⏰ Bot Uptime: ${hours}h ${minutes}m ${seconds}s\n🟢 Active session: ${activeSockets.size}\n╰————◉◉◉————🍁\n\n🔢 Your Number: ${number}\n`;
 
-                        await socket.sendMessage(m.chat, {
-                            audio: { url: "https://github.com/NethminaPansil/jki/raw/refs/heads/main/ElevenLabs_2026-10-01T12_27_16_Siren%20-%20Natural%20realistic%20conversational%20voice_pvc_sp88_s14_sb68_v4(2).ogg" },
-                            mimetype: 'audio/ogg; codecs=opus',
-                            ptt: true
-                        }, { quoted: msg });
+    await socket.sendPresenceUpdate('recording', m.chat);
 
-                        const templateButtons = [
-                            { buttonId: `${config.PREFIX}menu`, buttonText: { displayText: 'MENU' }, type: 1 },
-                            { buttonId: `${config.PREFIX}owner`, buttonText: { displayText: 'OWNER' }, type: 1 }
-                        ];
+    const audioUrl = "https://raw.githubusercontent.com/NethminaPansil/jki/main/ElevenLabs_2026-10-01T12_27_16_Siren%20-%20Natural%20realistic%20conversational%20voice_pvc_sp88_s14_sb68_v4(2).ogg";
 
-                        await socket.sendMessage(m.chat, {
-                            buttons: templateButtons,
-                            headerType: 1,
-                            viewOnce: true,
-                            image: { url: "https://files.catbox.moe/wh9ttz.jpg" },
-                            caption: `VORTEX MD ALIVE NOW\n\n${captionText}`,
-                        }, { quoted: msg });
+    try {
+        const axios = require('axios');
+        const { execSync } = require('child_process');
+        const fs = require('fs');
+        const path = require('path');
 
-                        break;
-                    }
+        // Temp file paths
+        const tempIn = path.join(__dirname, `temp_in_${Date.now()}.ogg`);
+        const tempOut = path.join(__dirname, `temp_out_${Date.now()}.ogg`);
+
+        // Buffer download කරලා save කිරීම
+        const res = await axios.get(audioUrl, { responseType: 'arraybuffer' });
+        fs.writeFileSync(tempIn, Buffer.from(res.data));
+
+        // WhatsApp PTT standard (Opus, 48kHz, Mono) එකට convert කිරීම
+        execSync(`ffmpeg -y -i "${tempIn}" -c:a libopus -b:a 32k -ar 48000 -ac 1 "${tempOut}"`);
+
+        await socket.sendMessage(m.chat, {
+            audio: fs.readFileSync(tempOut),
+            mimetype: 'audio/ogg; codecs=opus',
+            ptt: true
+        }, { quoted: msg });
+
+        // Temp files delete කිරීම
+        if (fs.existsSync(tempIn)) fs.unlinkSync(tempIn);
+        if (fs.existsSync(tempOut)) fs.unlinkSync(tempOut);
+
+    } catch (err) {
+        console.error('Voice note error:', err);
+    }
+
+    const templateButtons = [
+        { buttonId: `${config.PREFIX}menu`, buttonText: { displayText: 'MENU' }, type: 1 },
+        { buttonId: `${config.PREFIX}owner`, buttonText: { displayText: 'OWNER' }, type: 1 }
+    ];
+
+    await socket.sendMessage(m.chat, {
+        buttons: templateButtons,
+        headerType: 1,
+        viewOnce: true,
+        image: { url: "https://raw.githubusercontent.com/hikarii-99/anime/refs/heads/main/welcome.jpg?token=GHSAT0AAAAAAEQ4UA4OMCKZRYD4KJWSMN6M2ZK2WAQ" },
+        caption: `VORTEX MD ALIVE NOW\n\n${captionText}`,
+    }, { quoted: msg });
+
+    break;
+}
+
 
                     case 'play': {
                         const q = msg.message?.conversation ||
