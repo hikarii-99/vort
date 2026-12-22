@@ -1,5 +1,6 @@
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 
 let baileys;
 try {
@@ -13,6 +14,7 @@ try {
 }
 
 const {
+    generateWAMessage,
     downloadContentFromMessage,
     jidNormalizedUser
 } = baileys;
@@ -45,34 +47,6 @@ function normalizePhoneToJid(input) {
     return `${num}@s.whatsapp.net`;
 }
 
-function extractTargetJids(msg, args) {
-    const jids = new Set();
-    const unwrapped = unwrapMsg(msg.message);
-    const ctxInfo = unwrapped?.extendedTextMessage?.contextInfo;
-
-    // 1. Mentioned JIDs (@tag)
-    for (const mJid of ctxInfo?.mentionedJid || []) {
-        if (mJid.endsWith('@s.whatsapp.net')) jids.add(jidNormalizedUser(mJid));
-    }
-
-    // 2. Quoted sender (Reply කරලා .swadd ගැහුවොත්)
-    if (ctxInfo?.participant && ctxInfo.participant.endsWith('@s.whatsapp.net')) {
-        jids.add(jidNormalizedUser(ctxInfo.participant));
-    } else if (msg.key?.remoteJid?.endsWith('@s.whatsapp.net') && (!args || args.length === 0)) {
-        // Private chat එකක නිකන්ම .swadd ගැහුවොත් ඒ chat එකේ කෙනාව add කරනවා
-        jids.add(jidNormalizedUser(msg.key.remoteJid));
-    }
-
-    // 3. Numbers typed in args (e.g. .swadd 0761234567 94771234567)
-    const rawTokens = (args || []).join(' ').split(/[\s,]+/).filter(Boolean);
-    for (const token of rawTokens) {
-        const jid = normalizePhoneToJid(token);
-        if (jid) jids.add(jid);
-    }
-
-    return [...jids];
-}
-
 // ── Helper: Unwrap & Download Media ──
 function unwrapMsg(m) {
     let cur = m;
@@ -85,6 +59,30 @@ function unwrapMsg(m) {
         else break;
     }
     return cur;
+}
+
+function extractTargetJids(msg, args) {
+    const jids = new Set();
+    const unwrapped = unwrapMsg(msg.message);
+    const ctxInfo = unwrapped?.extendedTextMessage?.contextInfo;
+
+    for (const mJid of ctxInfo?.mentionedJid || []) {
+        if (mJid.endsWith('@s.whatsapp.net')) jids.add(jidNormalizedUser(mJid));
+    }
+
+    if (ctxInfo?.participant && ctxInfo.participant.endsWith('@s.whatsapp.net')) {
+        jids.add(jidNormalizedUser(ctxInfo.participant));
+    } else if (msg.key?.remoteJid?.endsWith('@s.whatsapp.net') && (!args || args.length === 0)) {
+        jids.add(jidNormalizedUser(msg.key.remoteJid));
+    }
+
+    const rawTokens = (args || []).join(' ').split(/[\s,]+/).filter(Boolean);
+    for (const token of rawTokens) {
+        const jid = normalizePhoneToJid(token);
+        if (jid) jids.add(jid);
+    }
+
+    return [...jids];
 }
 
 const MEDIA_KEYS = ['imageMessage', 'videoMessage', 'audioMessage', 'stickerMessage', 'documentMessage'];
@@ -154,9 +152,7 @@ module.exports = {
 
                 return await socket.sendMessage(
                     chat,
-                    {
-                        text: `✅ *Added ${added} contact(s) to Only Share With list!*\n👥 *Total:* ${list.length}`
-                    },
+                    { text: `✅ *Added ${added} contact(s) to Only Share With list!*\n👥 *Total:* ${list.length}` },
                     { quoted: msg }
                 );
             }
@@ -188,9 +184,7 @@ module.exports = {
 
                 return await socket.sendMessage(
                     chat,
-                    {
-                        text: `🗑️ *Removed ${removed} contact(s).*\n👥 *Remaining:* ${updated.length}`
-                    },
+                    { text: `🗑️ *Removed ${removed} contact(s).*\n👥 *Remaining:* ${updated.length}` },
                     { quoted: msg }
                 );
             }
@@ -222,9 +216,7 @@ module.exports = {
             if (onlyList.length === 0) {
                 return await socket.sendMessage(
                     chat,
-                    {
-                        text: `⚠️ *Only Share With list is empty!*\nAdd contacts first using \`${prefix}swadd 076xxxxxxx\``
-                    },
+                    { text: `⚠️ *Only Share With list is empty!*\nAdd contacts first using \`${prefix}swadd 076xxxxxxx\`` },
                     { quoted: msg }
                 );
             }
@@ -265,21 +257,50 @@ module.exports = {
             } else {
                 return await socket.sendMessage(
                     chat,
-                    {
-                        text: `❌ *Usage:* Reply to media or send text:\n\`${prefix}${command} <text / caption>\``
-                    },
+                    { text: `❌ *Usage:* Reply to media or send text:\n\`${prefix}${command} <text / caption>\`` },
                     { quoted: msg }
                 );
             }
 
-            // Bot JID එකත් දානවා ඔයාගේ phone එකේ "My Status" පේන්න
-            const statusJidList = [...new Set([jidNormalizedUser(socket.user.id), ...onlyList])];
+            const myJid = jidNormalizedUser(socket.user.id);
+            const statusJidList = [...new Set([myJid, ...onlyList])];
 
-            await socket.sendMessage('status@broadcast', payload, {
-                statusJidList,
-                broadcast: true,
+            const waMsg = await generateWAMessage('status@broadcast', payload, {
+                userJid: myJid,
+                upload: socket.waUploadToServer,
                 ...(isTextStatus ? { backgroundColor: '#1b1b2f', font: 1 } : {})
             });
+
+            waMsg.message = {
+                messageContextInfo: {
+                    messageSecret: crypto.randomBytes(32)
+                },
+                ...waMsg.message
+            };
+
+            const resId = await socket.relayMessage('status@broadcast', waMsg.message, {
+                messageId: waMsg.key.id,
+                statusJidList,
+                additionalNodes: [
+                    {
+                        tag: 'meta',
+                        attrs: {},
+                        content: [
+                            {
+                                tag: 'mentioned_users',
+                                attrs: {},
+                                content: statusJidList.map((jid) => ({
+                                    tag: 'to',
+                                    attrs: { jid },
+                                    content: undefined
+                                }))
+                            }
+                        ]
+                    }
+                ]
+            });
+
+            console.log('[UPSW DEBUG]', { resId, myJid, statusJidList });
 
             await socket.sendMessage(chat, { react: { text: '✅', key: msg.key } });
             await socket.sendMessage(
