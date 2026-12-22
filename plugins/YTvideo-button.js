@@ -1,12 +1,231 @@
-const axios = require('axios');
+'use strict';
+
+const https = require('node:https');
+const { createDecipheriv } = require('node:crypto');
 const yts = require('yt-search');
-const { generateWAMessageFromContent, proto, prepareWAMessageMedia } = require('baileys');
-const fs = require('fs');
-const os = require('os');
-const path = require('path');
-const crypto = require('crypto');
+
+let baileys;
+try {
+    baileys = require('baileys');
+} catch {
+    baileys = require('@dnuzi/baileys');
+}
+const { generateWAMessageFromContent, proto, prepareWAMessageMedia } = baileys;
 
 const QUALITIES = ['144', '240', '360', '480', '720', '1080'];
+
+// ── Save-Tube Scraper ──
+const CDN_HOST = /^cdn[0-9]+\.savetube\.vip$/;
+const ORIGIN = 'https://save-tube.com';
+const AES_KEY = Buffer.from('c5d58ef67a7584e4a29f6c35bbc4eb12', 'hex');
+
+function extractVideoID(input) {
+    const invalid = new Error('Invalid YouTube URL or 11-character video ID');
+    if (typeof input !== 'string') throw invalid;
+
+    const value = input.trim();
+    if (/^[\w-]{11}$/.test(value)) return value;
+
+    let u;
+    try {
+        u = new URL(value);
+    } catch {
+        throw invalid;
+    }
+
+    if (!['https:', 'http:'].includes(u.protocol) || u.username || u.password || u.port) {
+        throw invalid;
+    }
+
+    const host = u.hostname.replace(/^(www|m|music)\./, '');
+    let id;
+    if (host === 'youtu.be') {
+        id = u.pathname.match(/^\/([\w-]{11})\/?$/)?.[1];
+    } else if (host === 'youtube.com') {
+        id = /^\/watch\/?$/.test(u.pathname)
+            ? u.searchParams.get('v')
+            : u.pathname.match(/^\/(?:shorts|embed|live)\/([\w-]{11})\/?$/)?.[1];
+    }
+
+    if (!/^[\w-]{11}$/.test(id || '')) throw invalid;
+    return id;
+}
+
+function send(hostname, reqPath, payload) {
+    const body = payload ? JSON.stringify(payload) : null;
+    const headers = {
+        Accept: 'application/json, text/plain, */*',
+        Origin: ORIGIN,
+        Referer: ORIGIN + '/youtube-to-mp3/',
+        'Accept-Language': 'en-US,en;q=0.9',
+        'Sec-Fetch-Mode': 'cors',
+        'Sec-Fetch-Dest': 'empty',
+        'Sec-Fetch-Site': 'cross-site',
+        'User-Agent': 'SaveTubeNode/1.0 (Node.js)',
+    };
+
+    if (body) {
+        headers['Content-Type'] = 'application/json';
+        headers['Content-Length'] = Buffer.byteLength(body);
+    }
+
+    return new Promise((resolve, reject) => {
+        const req = https.request(
+            { hostname, path: reqPath, method: body ? 'POST' : 'GET', headers },
+            (res) => {
+                res.on('error', reject);
+                if (res.statusCode !== 200) {
+                    const extra = res.statusCode === 429 ? ' Rate limit reached, try again later.' : '';
+                    reject(new Error(`Save-Tube ${reqPath} HTTP ${res.statusCode}.${extra}`));
+                    res.destroy();
+                    return;
+                }
+
+                let size = 0;
+                const chunks = [];
+                res.on('data', (chunk) => {
+                    size += chunk.length;
+                    if (size > 2 * 1024 * 1024) {
+                        return res.destroy(new Error('Save-Tube response too large'));
+                    }
+                    chunks.push(chunk);
+                });
+
+                res.on('end', () => {
+                    try {
+                        resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+                    } catch {
+                        reject(new Error(`Save-Tube returned invalid JSON on ${reqPath}`));
+                    }
+                });
+            }
+        );
+
+        const timer = setTimeout(
+            () => req.destroy(Object.assign(new Error(`Save-Tube timeout on ${reqPath}`), { code: 'ETIMEDOUT' })),
+            35000
+        );
+        req.once('close', () => clearTimeout(timer));
+        req.once('error', reject);
+        req.end(body);
+    });
+}
+
+async function request(hostname, reqPath, payload) {
+    try {
+        return await send(hostname, reqPath, payload);
+    } catch (error) {
+        if (reqPath === '/download' || !['ECONNRESET', 'ETIMEDOUT', 'EAI_AGAIN'].includes(error.code)) {
+            throw error;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 1200));
+        return send(hostname, reqPath, payload);
+    }
+}
+
+async function getCdn() {
+    const { cdn } = await request('media.savetube.vip', '/api/random-cdn');
+    if (typeof cdn !== 'string' || !CDN_HOST.test(cdn)) {
+        throw new Error('Invalid Save-Tube CDN host');
+    }
+    return cdn;
+}
+
+function unpack(data) {
+    if (data && typeof data === 'object') return data;
+    try {
+        const bytes = Buffer.from(data, 'base64');
+        const decoder = createDecipheriv('aes-128-cbc', AES_KEY, bytes.subarray(0, 16));
+        const decrypted = Buffer.concat([decoder.update(bytes.subarray(16)), decoder.final()]);
+        return JSON.parse(decrypted.toString('utf8'));
+    } catch {
+        throw new Error('Failed to decrypt Save-Tube metadata');
+    }
+}
+
+async function callSaveTube(query, downloadType, requestedQuality) {
+    const id = extractVideoID(query);
+    const host = await getCdn();
+
+    const info = await request(host, '/v2/info', {
+        url: `https://www.youtube.com/watch?v=${id}`,
+    });
+
+    if (!info?.status || !info.data) {
+        throw new Error('Save-Tube could not read this video');
+    }
+
+    const meta = unpack(info.data);
+    const formats = downloadType === 'audio' ? meta?.audio_formats : meta?.video_formats;
+
+    if (!Array.isArray(formats) || formats.length === 0) {
+        throw new Error(`No ${downloadType} formats available for this video`);
+    }
+
+    const targetQuality = String(requestedQuality).replace(/p$/i, '').trim();
+    const selected = formats.find((f) => String(f.quality) === targetQuality) || formats[0];
+    const expectedExt = downloadType === 'audio' ? '.mp3' : '.mp4';
+
+    let link = null;
+    if (selected.url) {
+        try {
+            const u = new URL(selected.url);
+            if (
+                u.protocol === 'https:' &&
+                CDN_HOST.test(u.hostname) &&
+                !u.username &&
+                !u.password &&
+                !u.port &&
+                u.pathname.toLowerCase().endsWith(expectedExt)
+            ) {
+                link = u.href;
+            }
+        } catch {
+            // ignore invalid direct url
+        }
+    }
+
+    if (!link && meta.key) {
+        const result = await request(await getCdn(), '/download', {
+            downloadType,
+            quality: String(selected.quality),
+            key: meta.key,
+        });
+        link = result?.data?.downloadUrl;
+    }
+
+    if (!link) {
+        throw new Error(`Save-Tube did not return a ${downloadType} download link`);
+    }
+
+    const parsedUrl = new URL(link);
+    if (
+        parsedUrl.protocol !== 'https:' ||
+        !CDN_HOST.test(parsedUrl.hostname) ||
+        parsedUrl.username ||
+        parsedUrl.password ||
+        parsedUrl.port ||
+        !parsedUrl.pathname.toLowerCase().endsWith(expectedExt)
+    ) {
+        throw new Error(`Unexpected Save-Tube ${expectedExt} link`);
+    }
+
+    return {
+        id,
+        title: meta.title || id,
+        thumbnail: meta.thumbnail || `https://i.ytimg.com/vi/${id}/hqdefault.jpg`,
+        duration: meta.durationLabel || meta.duration || null,
+        quality: String(selected.quality),
+        type: downloadType,
+        url: parsedUrl.href,
+        createdAt: new Date().toISOString(),
+    };
+}
+
+function ytmp4(query, quality) {
+    if (!query) return Promise.reject(new Error('Missing url'));
+    return callSaveTube(query, 'video', quality || '720');
+}
 
 async function searchYT(query) {
     const r = await yts(query);
@@ -15,48 +234,10 @@ async function searchYT(query) {
     return videos[0];
 }
 
-async function downloadFromOracleBackend(videoUrl, quality, outputPath) {
-    const baseUrl = (process.env.YT_BACKEND_URL || '').replace(/\/+$/, '');
-    const apiKey = (process.env.YT_BACKEND_KEY || 'vortex_secret_123').trim();
-
-    if (!baseUrl) {
-        throw new Error('YT_BACKEND_URL is not configured in Railway Variables.');
-    }
-
-    const endpoint = `${baseUrl}/download?url=${encodeURIComponent(videoUrl)}&quality=${encodeURIComponent(quality)}&key=${encodeURIComponent(apiKey)}`;
-
-    const response = await axios({
-        method: 'GET',
-        url: endpoint,
-        responseType: 'stream',
-        timeout: 240000,
-        validateStatus: () => true
-    });
-
-    if (response.status !== 200) {
-        let errText = `Backend HTTP ${response.status}`;
-        try {
-            const chunks = [];
-            for await (const chunk of response.data) chunks.push(chunk);
-            const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-            if (parsed?.error) errText = parsed.error;
-        } catch {}
-        throw new Error(errText);
-    }
-
-    await new Promise((resolve, reject) => {
-        const writer = fs.createWriteStream(outputPath);
-        response.data.pipe(writer);
-        writer.on('error', reject);
-        writer.on('finish', resolve);
-    });
-
-    return outputPath;
-}
-
+// ── Plugin Export ──
 module.exports = {
     command: ['yt', 'ytdl', 'youtube', 'video'],
-    description: 'Download YouTube Videos via Oracle yt-dlp Backend',
+    description: 'Download YouTube Videos via Save-Tube',
 
     handler: async ({ socket, msg, sender, args, prefix }) => {
         try {
@@ -77,15 +258,16 @@ module.exports = {
 
             await socket.sendMessage(sender, { react: { text: '🔍', key: msg.key } });
 
-            const isUrl = /(?:youtu\.be\/|youtube\.com\/(?:watch\?v=|shorts\/))([\w-]+)/.test(input);
+            const isUrl = /(?:youtu\.be\/|youtube\.com\/(?:watch\?v=|shorts\/|live\/|embed\/))([\w-]+)/.test(input);
             let videoUrl, ytdata;
 
             if (isUrl) {
-                videoUrl = input.split('&')[0];
                 try {
-                    const videoId = videoUrl.match(/(?:youtu\.be\/|v=|shorts\/)([\w-]+)/)?.[1];
-                    ytdata = videoId ? await yts({ videoId }) : { title: 'YouTube Video', url: videoUrl };
+                    const videoId = extractVideoID(input);
+                    videoUrl = `https://www.youtube.com/watch?v=${videoId}`;
+                    ytdata = await yts({ videoId });
                 } catch {
+                    videoUrl = input.split('&')[0];
                     ytdata = { title: 'YouTube Video', url: videoUrl };
                 }
             } else {
@@ -233,34 +415,30 @@ module.exports = {
 
                     await socket.sendMessage(senderID, { react: { text: '⏳', key: reply.key } });
 
-                    const tempFilePath = path.join(os.tmpdir(), `vortex_yt_${crypto.randomBytes(6).toString('hex')}.mp4`);
-
                     try {
-                        await downloadFromOracleBackend(videoUrl, quality, tempFilePath);
+                        const result = await ytmp4(videoUrl, quality);
+                        const dlUrl = result.url;
+                        const actualQuality = result.quality || quality;
+                        const title = result.title || ytdata.title || 'YouTube Video';
 
-                        if (!fs.existsSync(tempFilePath) || fs.statSync(tempFilePath).size < 10000) {
-                            throw new Error('Downloaded file is empty or corrupted.');
-                        }
-
-                        const title = ytdata.title || 'YouTube Video';
                         const caption = `🎬 *VORTEX MD | YouTube Downloader*\n\n` +
                             `📌 *${title}*\n` +
-                            `🎬 Quality: ${quality}p\n` +
+                            `🎬 Quality: ${actualQuality}p\n` +
                             `📁 Format: ${isVideo ? 'Video' : 'Document'}\n\n` +
                             `> *Powered by VORTEX MD*`;
 
-                        const safeTitle = title.replace(/[^a-zA-Z0-9\s_-]/g, '').trim().replace(/\s+/g, '_') || 'video';
-                        const fileName = `${safeTitle}_${quality}p.mp4`;
+                        const safeTitle = title.replace(/[^a-zA-Z0-9\s_-]/g, '').trim().replace(/\s+/g, '_') || `video_${result.id}`;
+                        const fileName = `${safeTitle}_${actualQuality}p.mp4`;
 
                         if (isVideo) {
                             await socket.sendMessage(senderID, {
-                                video: { url: tempFilePath },
+                                video: { url: dlUrl },
                                 mimetype: 'video/mp4',
                                 caption
                             }, { quoted: reply });
                         } else {
                             await socket.sendMessage(senderID, {
-                                document: { url: tempFilePath },
+                                document: { url: dlUrl },
                                 mimetype: 'video/mp4',
                                 fileName,
                                 caption
@@ -269,15 +447,11 @@ module.exports = {
 
                         await socket.sendMessage(senderID, { react: { text: '✅', key: reply.key } });
                     } catch (e) {
-                        console.error('YT Oracle Backend error:', e.message);
+                        console.error('YT Save-Tube error:', e.message);
                         await socket.sendMessage(senderID, {
                             text: `❌ *Download failed:* ${e.message}`
                         }, { quoted: reply });
                         await socket.sendMessage(senderID, { react: { text: '❌', key: reply.key } });
-                    } finally {
-                        if (fs.existsSync(tempFilePath)) {
-                            try { fs.unlinkSync(tempFilePath); } catch {}
-                        }
                     }
                 }
             };
