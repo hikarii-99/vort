@@ -1,4 +1,5 @@
-const crypto = require('crypto');
+const fs = require('fs');
+const path = require('path');
 
 let baileys;
 try {
@@ -12,83 +13,61 @@ try {
 }
 
 const {
-    generateWAMessage,
     downloadContentFromMessage,
     jidNormalizedUser
 } = baileys;
 
-// ── Lightweight Contact Collector (pair.js එකේ global.store නැති නිසා) ──
-const knownContacts = new Set();
-const boundSockets = new WeakSet();
-let lastGroupSync = 0;
+const ONLY_LIST_FILE = path.join(process.cwd(), 'status_only.json');
 
-function addContactJid(jid) {
-    if (!jid || typeof jid !== 'string') return;
-    if (jid.endsWith('@s.whatsapp.net')) {
-        knownContacts.add(jidNormalizedUser(jid));
-    }
-}
-
-function attachContactCollector(socket) {
-    if (!socket?.ev || boundSockets.has(socket)) return;
-    boundSockets.add(socket);
-
-    socket.ev.on('contacts.upsert', (contacts) => {
-        if (!Array.isArray(contacts)) return;
-        for (const c of contacts) {
-            addContactJid(c?.id);
-            addContactJid(c?.phoneNumber);
-        }
-    });
-
-    socket.ev.on('contacts.update', (updates) => {
-        if (!Array.isArray(updates)) return;
-        for (const c of updates) {
-            addContactJid(c?.id);
-            addContactJid(c?.phoneNumber);
-        }
-    });
-
-    socket.ev.on('messages.upsert', ({ messages }) => {
-        if (!Array.isArray(messages)) return;
-        for (const msg of messages) {
-            addContactJid(msg?.key?.remoteJid);
-            addContactJid(msg?.key?.participant);
-        }
-    });
-}
-
-async function getStatusJidList(socket, config) {
-    const jids = new Set();
-
-    // 1. Bot JID & Owner JID
-    if (socket.user?.id) jids.add(jidNormalizedUser(socket.user.id));
-    if (config?.OWNER_NUMBER) {
-        const cleanOwner = String(config.OWNER_NUMBER).replace(/[^0-9]/g, '');
-        if (cleanOwner) jids.add(`${cleanOwner}@s.whatsapp.net`);
-    }
-
-    // 2. global.store (තිබුණොත්)
-    for (const jid of Object.keys(global.store?.contacts || {})) {
-        if (jid.endsWith('@s.whatsapp.net')) jids.add(jidNormalizedUser(jid));
-    }
-
-    // 3. Groups වල ඉන්න participants ලගෙන් contacts sync කරනවා (විනාඩි 10කට සැරයක් cache)
-    if (Date.now() - lastGroupSync > 10 * 60 * 1000 && typeof socket.groupFetchAllParticipating === 'function') {
-        try {
-            const groups = await socket.groupFetchAllParticipating();
-            for (const group of Object.values(groups || {})) {
-                for (const p of group?.participants || []) {
-                    addContactJid(p?.phoneNumber);
-                    addContactJid(p?.id);
-                }
+// ── Load / Save "Only Share With" List ──
+function loadOnlyList() {
+    try {
+        if (fs.existsSync(ONLY_LIST_FILE)) {
+            const data = JSON.parse(fs.readFileSync(ONLY_LIST_FILE, 'utf8'));
+            if (Array.isArray(data)) {
+                return [...new Set(data.filter(j => typeof j === 'string' && j.endsWith('@s.whatsapp.net')))];
             }
-            lastGroupSync = Date.now();
-        } catch {}
+        }
+    } catch {}
+    return [];
+}
+
+function saveOnlyList(list) {
+    fs.writeFileSync(ONLY_LIST_FILE, JSON.stringify([...new Set(list)], null, 2));
+}
+
+function normalizePhoneToJid(input) {
+    let num = String(input || '').replace(/[^0-9]/g, '');
+    if (!num || num.length < 7) return null;
+    if (num.startsWith('0') && num.length === 10) {
+        num = '94' + num.slice(1);
+    }
+    return `${num}@s.whatsapp.net`;
+}
+
+function extractTargetJids(msg, args) {
+    const jids = new Set();
+    const unwrapped = unwrapMsg(msg.message);
+    const ctxInfo = unwrapped?.extendedTextMessage?.contextInfo;
+
+    // 1. Mentioned JIDs (@tag)
+    for (const mJid of ctxInfo?.mentionedJid || []) {
+        if (mJid.endsWith('@s.whatsapp.net')) jids.add(jidNormalizedUser(mJid));
     }
 
-    for (const jid of knownContacts) {
-        jids.add(jid);
+    // 2. Quoted sender (Reply කරලා .swadd ගැහුවොත්)
+    if (ctxInfo?.participant && ctxInfo.participant.endsWith('@s.whatsapp.net')) {
+        jids.add(jidNormalizedUser(ctxInfo.participant));
+    } else if (msg.key?.remoteJid?.endsWith('@s.whatsapp.net') && (!args || args.length === 0)) {
+        // Private chat එකක නිකන්ම .swadd ගැහුවොත් ඒ chat එකේ කෙනාව add කරනවා
+        jids.add(jidNormalizedUser(msg.key.remoteJid));
+    }
+
+    // 3. Numbers typed in args (e.g. .swadd 0761234567 94771234567)
+    const rawTokens = (args || []).join(' ').split(/[\s,]+/).filter(Boolean);
+    for (const token of rawTokens) {
+        const jid = normalizePhoneToJid(token);
+        if (jid) jids.add(jid);
     }
 
     return [...jids];
@@ -114,14 +93,10 @@ function findMedia(rawMsg) {
     const unwrapped = unwrapMsg(rawMsg);
     if (!unwrapped) return null;
 
-    // 1. Direct media in the command message
     for (const key of MEDIA_KEYS) {
-        if (unwrapped[key]) {
-            return { type: key, media: unwrapped[key] };
-        }
+        if (unwrapped[key]) return { type: key, media: unwrapped[key] };
     }
 
-    // 2. Quoted media
     const ctxInfo =
         unwrapped?.extendedTextMessage?.contextInfo ||
         unwrapped?.imageMessage?.contextInfo ||
@@ -130,9 +105,7 @@ function findMedia(rawMsg) {
     const quotedUnwrapped = unwrapMsg(ctxInfo?.quotedMessage);
     if (quotedUnwrapped) {
         for (const key of MEDIA_KEYS) {
-            if (quotedUnwrapped[key]) {
-                return { type: key, media: quotedUnwrapped[key] };
-            }
+            if (quotedUnwrapped[key]) return { type: key, media: quotedUnwrapped[key] };
         }
     }
 
@@ -150,17 +123,113 @@ async function downloadBuf(mediaObj, msgType) {
 }
 
 module.exports = {
-    command: ['upsw', 'uploadstatus', 'sw'],
-    description: 'Upload WhatsApp Status (Text, Image, Video, Audio, Sticker, Document)',
+    command: ['upsw', 'uploadstatus', 'sw', 'swadd', 'swdel', 'swlist'],
+    description: 'Upload WhatsApp Status strictly to "Only Share With" list',
     ownerOnly: true,
 
-    handler: async ({ socket, msg, sender, from, args, command, prefix, config }) => {
+    handler: async ({ socket, msg, sender, from, args, command, prefix }) => {
         const chat = sender || from || msg.key.remoteJid;
-        attachContactCollector(socket);
-
-        const caption = (args || []).join(' ').trim();
 
         try {
+            // ── 1. ADD TO ONLY-SHARE-WITH LIST ──
+            if (command === 'swadd') {
+                const targets = extractTargetJids(msg, args);
+                if (targets.length === 0) {
+                    return await socket.sendMessage(
+                        chat,
+                        { text: `❌ *Usage:* \`${prefix}swadd 076xxxxxxx\` (or reply/tag a contact)` },
+                        { quoted: msg }
+                    );
+                }
+
+                const list = loadOnlyList();
+                let added = 0;
+                for (const jid of targets) {
+                    if (!list.includes(jid)) {
+                        list.push(jid);
+                        added++;
+                    }
+                }
+                saveOnlyList(list);
+
+                return await socket.sendMessage(
+                    chat,
+                    {
+                        text: `✅ *Added ${added} contact(s) to Only Share With list!*\n👥 *Total:* ${list.length}`
+                    },
+                    { quoted: msg }
+                );
+            }
+
+            // ── 2. REMOVE FROM ONLY-SHARE-WITH LIST ──
+            if (command === 'swdel') {
+                if ((args[0] || '').toLowerCase() === 'all') {
+                    saveOnlyList([]);
+                    return await socket.sendMessage(
+                        chat,
+                        { text: '🗑️ *Only Share With list cleared!*' },
+                        { quoted: msg }
+                    );
+                }
+
+                const targets = extractTargetJids(msg, args);
+                if (targets.length === 0) {
+                    return await socket.sendMessage(
+                        chat,
+                        { text: `❌ *Usage:* \`${prefix}swdel 076xxxxxxx\` or \`${prefix}swdel all\`` },
+                        { quoted: msg }
+                    );
+                }
+
+                const list = loadOnlyList();
+                const updated = list.filter(jid => !targets.includes(jid));
+                const removed = list.length - updated.length;
+                saveOnlyList(updated);
+
+                return await socket.sendMessage(
+                    chat,
+                    {
+                        text: `🗑️ *Removed ${removed} contact(s).*\n👥 *Remaining:* ${updated.length}`
+                    },
+                    { quoted: msg }
+                );
+            }
+
+            // ── 3. VIEW ONLY-SHARE-WITH LIST ──
+            if (command === 'swlist') {
+                const list = loadOnlyList();
+                if (list.length === 0) {
+                    return await socket.sendMessage(
+                        chat,
+                        { text: `📋 *Only Share With list is empty.*\n\nUse \`${prefix}swadd 076xxxxxxx\` to add contacts.` },
+                        { quoted: msg }
+                    );
+                }
+
+                const textList = list.map((jid, i) => `${i + 1}. @${jid.split('@')[0]}`).join('\n');
+                return await socket.sendMessage(
+                    chat,
+                    {
+                        text: `🔒 *Only Share With List (${list.length})*\n\n${textList}\n\n> *VORTEX MD*`,
+                        mentions: list
+                    },
+                    { quoted: msg }
+                );
+            }
+
+            // ── 4. UPLOAD STATUS (.upsw / .sw / .uploadstatus) ──
+            const onlyList = loadOnlyList();
+            if (onlyList.length === 0) {
+                return await socket.sendMessage(
+                    chat,
+                    {
+                        text: `⚠️ *Only Share With list is empty!*\nAdd contacts first using \`${prefix}swadd 076xxxxxxx\``
+                    },
+                    { quoted: msg }
+                );
+            }
+
+            const caption = (args || []).join(' ').trim();
             const target = findMedia(msg.message);
             let payload = null;
             let isTextStatus = false;
@@ -197,33 +266,27 @@ module.exports = {
                 return await socket.sendMessage(
                     chat,
                     {
-                        text: `❌ *Usage:* Reply to a media (Image/Video/Audio/Sticker) or send text:\n\`${prefix}${command} <text / caption>\``
+                        text: `❌ *Usage:* Reply to media or send text:\n\`${prefix}${command} <text / caption>\``
                     },
                     { quoted: msg }
                 );
             }
 
-            const statusJidList = await getStatusJidList(socket, config);
+            // Bot JID එකත් දානවා ඔයාගේ phone එකේ "My Status" පේන්න
+            const statusJidList = [...new Set([jidNormalizedUser(socket.user.id), ...onlyList])];
 
-            const waMsg = await generateWAMessage('status@broadcast', payload, {
-                upload: socket.waUploadToServer,
+            await socket.sendMessage('status@broadcast', payload, {
+                statusJidList,
+                broadcast: true,
                 ...(isTextStatus ? { backgroundColor: '#1b1b2f', font: 1 } : {})
-            });
-
-            waMsg.message = {
-                messageContextInfo: { messageSecret: crypto.randomBytes(32) },
-                ...waMsg.message
-            };
-
-            await socket.relayMessage('status@broadcast', waMsg.message, {
-                messageId: waMsg.key.id,
-                statusJidList
             });
 
             await socket.sendMessage(chat, { react: { text: '✅', key: msg.key } });
             await socket.sendMessage(
                 chat,
-                { text: `✅ *Status uploaded successfully!*\n👥 *Recipients:* ${statusJidList.length} contacts\n\n> *VORTEX MD*` },
+                {
+                    text: `✅ *Status Uploaded (Only Share With)!*\n🔒 *Shared with:* ${onlyList.length} contact(s)\n\n> *VORTEX MD*`
+                },
                 { quoted: msg }
             );
         } catch (err) {
