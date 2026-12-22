@@ -1,6 +1,5 @@
 const fs = require('fs');
 const path = require('path');
-const crypto = require('crypto');
 
 let baileys;
 try {
@@ -13,13 +12,10 @@ try {
     }
 }
 
-const {
-    generateWAMessage,
-    downloadContentFromMessage,
-    jidNormalizedUser
-} = baileys;
+const { downloadContentFromMessage, jidNormalizedUser } = baileys;
 
-const ONLY_LIST_FILE = path.join(process.cwd(), 'status_only.json');
+const BOT_DIR = path.resolve(__dirname, '..');
+const ONLY_LIST_FILE = path.join(BOT_DIR, 'status_only.json');
 
 // ── Load / Save "Only Share With" List ──
 function loadOnlyList() {
@@ -67,10 +63,12 @@ function extractTargetJids(msg, args) {
     const ctxInfo = unwrapped?.extendedTextMessage?.contextInfo;
 
     for (const mJid of ctxInfo?.mentionedJid || []) {
-        if (mJid.endsWith('@s.whatsapp.net')) jids.add(jidNormalizedUser(mJid));
+        if (mJid.endsWith('@s.whatsapp.net') || mJid.endsWith('@lid')) {
+            jids.add(jidNormalizedUser(mJid));
+        }
     }
 
-    if (ctxInfo?.participant && ctxInfo.participant.endsWith('@s.whatsapp.net')) {
+    if (ctxInfo?.participant && (ctxInfo.participant.endsWith('@s.whatsapp.net') || ctxInfo.participant.endsWith('@lid'))) {
         jids.add(jidNormalizedUser(ctxInfo.participant));
     } else if (msg.key?.remoteJid?.endsWith('@s.whatsapp.net') && (!args || args.length === 0)) {
         jids.add(jidNormalizedUser(msg.key.remoteJid));
@@ -120,9 +118,49 @@ async function downloadBuf(mediaObj, msgType) {
     return buf;
 }
 
+async function buildPayload(msg, caption) {
+    const target = findMedia(msg.message);
+    if (target) {
+        const buf = await downloadBuf(target.media, target.type);
+        const mime = target.media?.mimetype || '';
+
+        if (target.type === 'imageMessage') {
+            return { payload: { image: buf, caption }, isText: false };
+        }
+        if (target.type === 'videoMessage') {
+            return { payload: { video: buf, caption }, isText: false };
+        }
+        if (target.type === 'audioMessage') {
+            return {
+                payload: { audio: buf, mimetype: mime || 'audio/mp4', ptt: Boolean(target.media?.ptt) },
+                isText: false
+            };
+        }
+        if (target.type === 'stickerMessage') {
+            return { payload: { sticker: buf }, isText: false };
+        }
+        if (target.type === 'documentMessage') {
+            return {
+                payload: {
+                    document: buf,
+                    mimetype: mime || 'application/octet-stream',
+                    fileName: target.media?.fileName || 'file'
+                },
+                isText: false
+            };
+        }
+    }
+
+    if (caption) {
+        return { payload: { text: caption }, isText: true };
+    }
+
+    return null;
+}
+
 module.exports = {
-    command: ['upsw', 'uploadstatus', 'sw', 'swadd', 'swdel', 'swlist'],
-    description: 'Upload WhatsApp Status strictly to "Only Share With" list',
+    command: ['upsw', 'uploadstatus', 'sw', 'swadd', 'swdel', 'swlist', 'swtag', 'swmention'],
+    description: 'Upload WhatsApp Status using native Baileys sendStatus / sendStatusMentions',
     ownerOnly: true,
 
     handler: async ({ socket, msg, sender, from, args, command, prefix }) => {
@@ -131,7 +169,7 @@ module.exports = {
         try {
             // ── 1. ADD TO ONLY-SHARE-WITH LIST ──
             if (command === 'swadd') {
-                const targets = extractTargetJids(msg, args);
+                const targets = extractTargetJids(msg, args).filter(j => j.endsWith('@s.whatsapp.net'));
                 if (targets.length === 0) {
                     return await socket.sendMessage(
                         chat,
@@ -211,7 +249,45 @@ module.exports = {
                 );
             }
 
-            // ── 4. UPLOAD STATUS (.upsw / .sw / .uploadstatus) ──
+            // ── 4. STATUS MENTION (.swtag / .swmention) ──
+            if (command === 'swtag' || command === 'swmention') {
+                if (typeof socket.sendStatusMentions !== 'function') {
+                    throw new Error('socket.sendStatusMentions is not available in this Baileys version.');
+                }
+
+                const caption = (args || []).join(' ').replace(/@\d+/g, '').trim();
+                const targets = extractTargetJids(msg, []);
+                const built = await buildPayload(msg, caption);
+
+                if (!built) {
+                    return await socket.sendMessage(
+                        chat,
+                        { text: `❌ *Usage:* Reply to media or send text:\n\`${prefix}${command} @user <caption/text>\`` },
+                        { quoted: msg }
+                    );
+                }
+
+                await socket.sendMessage(chat, { react: { text: '⏳', key: msg.key } });
+
+                const mentionTarget = targets.length === 1 ? targets[0] : (targets.length > 1 ? targets : chat);
+                await socket.sendStatusMentions(chat, {
+                    ...built.payload,
+                    mentions: mentionTarget
+                });
+
+                await socket.sendMessage(chat, { react: { text: '✅', key: msg.key } });
+                return await socket.sendMessage(
+                    chat,
+                    { text: `✅ *Status Mention Uploaded!*\n\n> *VORTEX MD*` },
+                    { quoted: msg }
+                );
+            }
+
+            // ── 5. UPLOAD STATUS (.upsw / .sw / .uploadstatus) ──
+            if (typeof socket.sendStatus !== 'function') {
+                throw new Error('socket.sendStatus is not available in this Baileys version.');
+            }
+
             const onlyList = loadOnlyList();
             if (onlyList.length === 0) {
                 return await socket.sendMessage(
@@ -222,39 +298,11 @@ module.exports = {
             }
 
             const caption = (args || []).join(' ').trim();
-            const target = findMedia(msg.message);
-            let payload = null;
-            let isTextStatus = false;
+            await socket.sendMessage(chat, { react: { text: '⏳', key: msg.key } });
 
-            if (target) {
-                await socket.sendMessage(chat, { react: { text: '⏳', key: msg.key } });
-                const buf = await downloadBuf(target.media, target.type);
-                const mime = target.media?.mimetype || '';
-
-                if (target.type === 'imageMessage') {
-                    payload = { image: buf, caption };
-                } else if (target.type === 'videoMessage') {
-                    payload = { video: buf, caption };
-                } else if (target.type === 'audioMessage') {
-                    payload = {
-                        audio: buf,
-                        mimetype: mime || 'audio/mp4',
-                        ptt: Boolean(target.media?.ptt)
-                    };
-                } else if (target.type === 'stickerMessage') {
-                    payload = { sticker: buf };
-                } else if (target.type === 'documentMessage') {
-                    payload = {
-                        document: buf,
-                        mimetype: mime || 'application/octet-stream',
-                        fileName: target.media?.fileName || 'file'
-                    };
-                }
-            } else if (caption) {
-                await socket.sendMessage(chat, { react: { text: '⏳', key: msg.key } });
-                payload = { text: caption };
-                isTextStatus = true;
-            } else {
+            const built = await buildPayload(msg, caption);
+            if (!built) {
+                await socket.sendMessage(chat, { react: { text: '❌', key: msg.key } });
                 return await socket.sendMessage(
                     chat,
                     { text: `❌ *Usage:* Reply to media or send text:\n\`${prefix}${command} <text / caption>\`` },
@@ -262,45 +310,17 @@ module.exports = {
                 );
             }
 
-            const myJid = jidNormalizedUser(socket.user.id);
-            const statusJidList = [...new Set([myJid, ...onlyList])];
+            const statusJidList = [
+                ...new Set([
+                    ...(socket.user?.id ? [jidNormalizedUser(socket.user.id)] : []),
+                    ...onlyList
+                ])
+            ];
 
-            const waMsg = await generateWAMessage('status@broadcast', payload, {
-                userJid: myJid,
-                upload: socket.waUploadToServer,
-                ...(isTextStatus ? { backgroundColor: '#1b1b2f', font: 1 } : {})
-            });
-
-            waMsg.message = {
-                messageContextInfo: {
-                    messageSecret: crypto.randomBytes(32)
-                },
-                ...waMsg.message
-            };
-
-            const resId = await socket.relayMessage('status@broadcast', waMsg.message, {
-                messageId: waMsg.key.id,
+            await socket.sendStatus(built.payload, {
                 statusJidList,
-                additionalNodes: [
-                    {
-                        tag: 'meta',
-                        attrs: {},
-                        content: [
-                            {
-                                tag: 'mentioned_users',
-                                attrs: {},
-                                content: statusJidList.map((jid) => ({
-                                    tag: 'to',
-                                    attrs: { jid },
-                                    content: undefined
-                                }))
-                            }
-                        ]
-                    }
-                ]
+                ...(built.isText ? { backgroundColor: '#1b1b2f', font: 1 } : {})
             });
-
-            console.log('[UPSW DEBUG]', { resId, myJid, statusJidList });
 
             await socket.sendMessage(chat, { react: { text: '✅', key: msg.key } });
             await socket.sendMessage(
