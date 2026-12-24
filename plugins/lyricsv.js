@@ -1,3 +1,4 @@
+
 /**
  * Name    : IDE Lyric 2
  * Bot     : VORTEX MD 
@@ -29,10 +30,7 @@ const MAX_SEC = 75;
 const FONT_BASE = 'https://cdn.jsdelivr.net/npm/@fontsource';
 
 const AUDIO_APIS = [
-    'https://api.siputzx.my.id/api/d/ytmp3?url={url}',
-    'https://api.ryzumi.vip/api/downloader/ytmp3?url={url}',
-    'https://api.nekolabs.web.id/downloader/youtube/v1?url={url}&format=mp3',
-    'https://api.vreden.my.id/api/v1/download/youtube/audio?url={url}&quality=128'
+    'https://vortex-api-theta.vercel.app/download/ytmp3?url={url}'
 ];
 
 const PIPED_HOSTS = ['https://pipedapi.kavin.rocks', 'https://api.piped.private.coffee'];
@@ -568,6 +566,11 @@ module.exports = {
             for (const tpl of AUDIO_APIS) {
                 try {
                     const json = await grabJson(tpl.replace('{url}', encUri(url)).replace('{id}', id), 40000);
+                    const directUrl = json?.status && json?.result?.url;
+                    if (directUrl) {
+                        const file = await saveBuffer(await grab(directUrl, 90000), dir, 'mp3');
+                        if (probeAudio(file) > 20) return file;
+                    }
                     const cands = collectUrls(json).sort((a, b) => rankUrl(b) - rankUrl(a));
                     for (const c of cands.slice(0, 3)) {
                         if (rankUrl(c) < -3) continue;
@@ -584,33 +587,33 @@ module.exports = {
         async function findAudio(info, dir) {
             const q = `${info.artist} ${info.track}`.trim();
             let list = [];
-            let ytError = '';
+            let lastError = '';
             try {
-                list = await ytDlpSearch(`${q} audio`);
-            } catch (e) {
-                ytError = e.message;
-            }
+                list = await ytSearch(`${q} audio`);
+            } catch {}
             if (!list.length) {
                 try {
-                    list = await ytSearch(`${q} audio`);
-                } catch {}
+                    list = await ytDlpSearch(`${q} audio`);
+                } catch (e) {
+                    lastError = e.message;
+                }
             }
             if (!list.length) list = await pipedSearch(q);
             const errors = [];
             for (const v of pickVideos(list, info).slice(0, 3)) {
-                for (const fn of [audioViaYtDlp, audioViaLib, audioViaPiped, audioViaApis]) {
+                for (const fn of [audioViaApis, audioViaYtDlp, audioViaLib, audioViaPiped]) {
                     try {
                         const file = await fn(v.id, dir);
                         const dur = probeAudio(file);
                         if (dur > 20) return { file, duration: dur, video: v };
                         errors.push('invalid audio file');
                     } catch (e) {
-                        if (fn === audioViaYtDlp) ytError = e.message;
+                        if (fn === audioViaApis) lastError = e.message;
                         errors.push(e.message);
                     }
                 }
             }
-            throw new Error(ytError || errors.slice(-2).join(' | ') || 'song not found');
+            throw new Error(lastError || errors.slice(-2).join(' | ') || 'song not found');
         }
 
         async function quotedAudio(dir) {
