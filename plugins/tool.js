@@ -679,12 +679,11 @@ module.exports = {
                 await socket.sendMessage(
                     chat,
                     {
-                        document: outBuf,
+                        image: outBuf,
                         mimetype: 'image/png',
-                        fileName: `vortex_${typeKey}_${scaleFactor}x.png`,
                         caption:
                             `✨ *VORTEX MD | AI ${typeKey.toUpperCase()}*\n` +
-                            `📐 *Scale:* ${scaleFactor}x (Full HD PNG)\n\n` +
+                            `📐 *Scale:* ${scaleFactor}x\n\n` +
                             `> *Powered by VORTEX MD*`
                     },
                     { quoted: msg }
@@ -715,10 +714,9 @@ module.exports = {
                 await socket.sendMessage(
                     chat,
                     {
-                        document: outBuf,
+                        image: outBuf,
                         mimetype: 'image/png',
-                        fileName: `vortex_rmbg_${Date.now()}.png`,
-                        caption: `✂️ *Background Removed (Transparent PNG)*\n\n> *Powered by VORTEX MD*`
+                        caption: `✂️ *Background Removed*\n\n> *Powered by VORTEX MD*`
                     },
                     { quoted: msg }
                 );
@@ -751,7 +749,6 @@ module.exports = {
                 const res = await editImage(imgBuf, prompt);
                 const data = res.result || {};
 
-                // Extract URL or base64 image from API response
                 const outUrl =
                     data.image_url ||
                     data.url ||
