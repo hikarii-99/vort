@@ -16,7 +16,7 @@ try {
 }
 const { generateWAMessageFromContent, proto, prepareWAMessageMedia } = baileys;
 
-const BASE = 'https://cineverselk.space';
+const BASE = 'https://aged-sun-ebf6.nethminapansilu32.workers.dev';
 const FALLBACK_THUMB = 'https://files.catbox.moe/jcx2qo.jpg';
 const TEMP_DIR = path.join(__dirname, 'temp_cineverse');
 const MAX_RESULTS = 15;
